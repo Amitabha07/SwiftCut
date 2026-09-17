@@ -1,0 +1,9 @@
+# SwiftCut runtime dependencies (Python 3.10+)
+#
+# FFmpeg itself is NOT a pip package - install the binary separately and make
+# sure `ffmpeg` and `ffprobe` are on your PATH. See the README.
+
+PyQt6>=6.6,<7            # GUI toolkit (PySide6 also works, see README)
+opencv-python>=4.8       # frame-accurate decoding for the preview canvas
+Pillow>=10.0             # batch image compression / format conversion
+numpy>=1.24              # pulled in by opencv-python; pinned for the frame buffers
