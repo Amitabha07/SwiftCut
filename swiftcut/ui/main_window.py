@@ -33,6 +33,11 @@ from .widgets import CollapsibleBox, SliderRow, VideoCanvas, section_label, sepa
 APP_NAME = "SwiftCut"
 SIDEBAR_WIDTH = 384
 
+#: Bounds of the speed multiplier, shared by the slider, the spin box and the
+#: preview. Both the preview and the export honour whatever is set here.
+MIN_SPEED = 0.1
+MAX_SPEED = 20.0
+
 AUDIO_MODE_LABELS = [
     ("Resample (keep pitch)", "resample"),
     ("Mute audio", "mute"),
@@ -308,7 +313,7 @@ class MainWindow(QMainWindow):
         caption = QLabel("Custom")
         caption.setObjectName("Hint")
         self.speed_spin = QDoubleSpinBox()
-        self.speed_spin.setRange(0.1, 10.0)
+        self.speed_spin.setRange(MIN_SPEED, MAX_SPEED)
         self.speed_spin.setSingleStep(0.05)
         self.speed_spin.setDecimals(2)
         self.speed_spin.setValue(1.0)
@@ -320,8 +325,11 @@ class MainWindow(QMainWindow):
         custom.addWidget(self.speed_spin)
         body.addLayout(custom)
 
-        self.speed_slider = SliderRow("Playback rate", 10, 1000, 100, "x",
+        self.speed_slider = SliderRow("Playback rate", int(MIN_SPEED * 100),
+                                      int(MAX_SPEED * 100), 100, "x",
                                       formatter=lambda v: f"{v / 100:.2f}x")
+        self.speed_slider.slider.setToolTip(
+            f"{MIN_SPEED:g}x to {MAX_SPEED:g}x - drives both the preview and the export")
         self.speed_slider.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.speed_slider.valueChanged.connect(self._on_speed_slider)
         body.addWidget(self.speed_slider)
@@ -738,6 +746,8 @@ class MainWindow(QMainWindow):
         self.output_field.setText(str(self.output_dir))
 
         self.decoder = DecoderThread(path, self)
+        # Preview at whatever the Speed Multiplier is already set to.
+        self.decoder.set_speed(self.current_speed())
         self.decoder.opened.connect(self._on_decoder_opened)
         self.decoder.frameReady.connect(self._on_frame_ready)
         self.decoder.playbackEnded.connect(self._on_playback_ended)
@@ -815,7 +825,7 @@ class MainWindow(QMainWindow):
     @pyqtSlot()
     def _on_playback_ended(self) -> None:
         self.is_playing = False
-        self.btn_play.setText("Play")
+        self._update_play_button()
 
     @pyqtSlot(str)
     def _on_decoder_error(self, message: str) -> None:
@@ -833,12 +843,12 @@ class MainWindow(QMainWindow):
         if self.is_playing:
             self.decoder.pause()
             self.is_playing = False
-            self.btn_play.setText("Play")
+            self._update_play_button()
         else:
             start = 0 if self.frame_index >= self.frame_count - 1 else None
             self.decoder.start_playback(from_index=start)
             self.is_playing = True
-            self.btn_play.setText("Pause")
+            self._update_play_button()
 
     def step_frames(self, delta: int) -> None:
         if not self.decoder or self.frame_count <= 0:
@@ -846,7 +856,7 @@ class MainWindow(QMainWindow):
         if self.is_playing:
             self.decoder.pause()
             self.is_playing = False
-            self.btn_play.setText("Play")
+            self._update_play_button()
         self.seek_frame(self.frame_index + delta)
 
     def seek_frame(self, index: int) -> None:
@@ -859,7 +869,7 @@ class MainWindow(QMainWindow):
         if self.is_playing:
             self.decoder.pause()
             self.is_playing = False
-            self.btn_play.setText("Play")
+            self._update_play_button()
         self.seek_frame(int(round(seconds * self.fps)))
 
     def _update_timecode(self) -> None:
@@ -953,6 +963,9 @@ class MainWindow(QMainWindow):
     # Settings plumbing
     # ================================================================== #
 
+    def current_speed(self) -> float:
+        return float(self.speed_spin.value())
+
     def set_speed(self, value: float) -> None:
         self.speed_spin.blockSignals(True)
         self.speed_spin.setValue(value)
@@ -961,6 +974,7 @@ class MainWindow(QMainWindow):
         self.speed_slider.setValue(int(round(value * 100)))
         self.speed_slider.slider.blockSignals(False)
         self._sync_speed_presets(value)
+        self._apply_playback_speed()
         self._update_estimates()
 
     def _on_speed_spin(self, value: float) -> None:
@@ -968,6 +982,7 @@ class MainWindow(QMainWindow):
         self.speed_slider.setValue(int(round(value * 100)))
         self.speed_slider.slider.blockSignals(False)
         self._sync_speed_presets(value)
+        self._apply_playback_speed()
         self._update_estimates()
 
     def _on_speed_slider(self, value: int) -> None:
@@ -976,7 +991,27 @@ class MainWindow(QMainWindow):
         self.speed_spin.setValue(speed)
         self.speed_spin.blockSignals(False)
         self._sync_speed_presets(speed)
+        self._apply_playback_speed()
         self._update_estimates()
+
+    def _apply_playback_speed(self) -> None:
+        """Push the multiplier to the preview decoder; applies mid-playback too."""
+        speed = self.current_speed()
+        if self.decoder is not None:
+            self.decoder.set_speed(speed)
+        self._update_play_button()
+
+    def _update_play_button(self) -> None:
+        """Label the transport button with the rate it will actually play at."""
+        speed = self.current_speed()
+        if self.is_playing:
+            self.btn_play.setText("Pause")
+        else:
+            self.btn_play.setText("Play" if abs(speed - 1.0) < 1e-6
+                                  else f"Play {speed:g}x")
+        self.btn_play.setToolTip(
+            f"Play / Pause (Space) - previews at the Speed Multiplier rate "
+            f"({speed:g}x)")
 
     def _sync_speed_presets(self, speed: float) -> None:
         self.speed_group.setExclusive(False)
@@ -1035,9 +1070,12 @@ class MainWindow(QMainWindow):
 
         if self.timeline.duration > 0:
             self.speed_note.setText(
-                f"Output duration at {speed:g}x: {format_timecode(output, True)}")
+                f"Preview and export both run at {speed:g}x - "
+                f"output duration {format_timecode(output, True)}.")
         else:
-            self.speed_note.setText("Open a clip to see the resulting duration.")
+            self.speed_note.setText(
+                "Drives both the preview and the export. Open a clip to see the "
+                "resulting duration.")
 
         if not segments:
             self.export_note.setText("One file covering the whole clip.")
@@ -1301,7 +1339,7 @@ class MainWindow(QMainWindow):
     def _stop_decoder(self) -> None:
         if self.decoder is not None:
             self.is_playing = False
-            self.btn_play.setText("Play")
+            self._update_play_button()
             try:
                 self.decoder.shutdown()
             except RuntimeError:

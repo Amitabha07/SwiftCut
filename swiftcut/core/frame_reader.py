@@ -32,6 +32,11 @@ FORWARD_DECODE_LIMIT = 24
 #: How far back to re-seek when OpenCV overshoots the requested frame.
 SEEK_BACKOFF_FRAMES = 90
 
+#: Upper bound on how many frames a second we try to decode and paint during
+#: playback. Beyond this, fast playback skips frames instead of falling behind:
+#: 20x on 30 fps footage would otherwise need 600 decoded frames per second.
+MAX_DISPLAY_FPS = 30.0
+
 
 def bgr_to_qimage(frame: np.ndarray) -> QImage:
     """Convert an OpenCV BGR frame to a self-owning :class:`QImage`.
@@ -205,6 +210,7 @@ class DecoderThread(QThread):
         self._target = 0
         self._play_from: Optional[int] = None
         self._loop_range: Optional[Tuple[int, int]] = None
+        self._speed = 1.0
 
     # -- public API (called from the GUI thread) --------------------------- #
 
@@ -226,6 +232,16 @@ class DecoderThread(QThread):
             self._play_from = None if from_index is None else int(from_index)
             self._loop_range = loop_range
             self._lock.notify()
+
+    def set_speed(self, speed: float) -> None:
+        """Set the playback rate multiplier; takes effect while already playing."""
+        with self._lock:
+            self._speed = max(0.05, float(speed))
+
+    @property
+    def speed(self) -> float:
+        with self._lock:
+            return self._speed
 
     def pause(self) -> None:
         with self._lock:
@@ -295,8 +311,25 @@ class DecoderThread(QThread):
         self.frameReady.emit(reader.position, bgr_to_qimage(frame))
         return reader.position
 
+    @staticmethod
+    def _pacing(fps: float, speed: float) -> Tuple[int, float]:
+        """Return ``(frames_to_advance, delay)`` honouring *speed*.
+
+        Below :data:`MAX_DISPLAY_FPS` every frame is shown and only the delay
+        changes, which keeps slow motion perfectly smooth. Above it, frames are
+        skipped instead - 8x playback shows every 8th frame at a steady 30 fps
+        rather than trying (and failing) to decode 240 a second.
+        """
+        fps = fps if fps and fps > 0 else 30.0
+        speed = max(0.05, float(speed))
+        needed = fps * speed
+        if needed <= MAX_DISPLAY_FPS:
+            return 1, 1.0 / needed
+        step = max(1, int(round(needed / MAX_DISPLAY_FPS)))
+        return step, step / needed
+
     def _play(self, from_index: Optional[int], loop_range: Optional[Tuple[int, int]]) -> None:
-        """Decode sequentially, pacing to the source frame rate."""
+        """Decode sequentially, pacing to the source frame rate times the speed."""
         reader = self._reader
         if reader is None:
             return
@@ -305,13 +338,29 @@ class DecoderThread(QThread):
             reader.read_at(from_index)
 
         stop_at = loop_range[1] if loop_range else None
-        interval = 1.0 / reader.fps
+        with self._lock:
+            speed = self._speed
+        step, interval = self._pacing(reader.fps, speed)
         next_due = time.perf_counter()
 
         while True:
             with self._lock:
                 if self._mode != _PLAY:
                     return  # paused, re-seeked or quitting - let run() re-dispatch
+                if self._speed != speed:
+                    # The rate was changed mid-playback: re-pace from now.
+                    speed = self._speed
+                    step, interval = self._pacing(reader.fps, speed)
+                    next_due = time.perf_counter()
+
+            # Skip the frames this rate asks us to jump over.
+            exhausted = False
+            for _ in range(step - 1):
+                if not reader.grab_next():
+                    exhausted = True
+                    break
+            if exhausted:
+                break
 
             frame = reader.read_next()
             if frame is None:
@@ -328,11 +377,11 @@ class DecoderThread(QThread):
                 time.sleep(slack)
             else:
                 # Running behind: drop whole frames rather than accumulate lag.
-                behind = int(-slack / interval)
-                for _ in range(min(behind, 8)):
+                behind = int(-slack / interval) if interval > 0 else 0
+                for _ in range(min(behind * step, 300)):
                     if not reader.grab_next():
                         break
-                    next_due += interval
+                next_due = time.perf_counter()
 
         with self._lock:
             if self._mode == _PLAY:

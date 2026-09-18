@@ -39,7 +39,7 @@ def test_atempo_chain_stays_in_range(speed, expected):
     assert atempo_chain(speed) == expected
 
 
-@pytest.mark.parametrize("speed", [0.2, 0.7, 1.0, 3.3, 7.3, 10.0])
+@pytest.mark.parametrize("speed", [0.1, 0.2, 0.7, 1.0, 3.3, 7.3, 10.0, 13.5, 20.0])
 def test_atempo_factors_multiply_back_to_speed(speed):
     product = 1.0
     for factor in atempo_chain(speed):
