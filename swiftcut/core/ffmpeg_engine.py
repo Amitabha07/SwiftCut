@@ -79,13 +79,34 @@ class FFmpegNotFoundError(RuntimeError):
         self.hint = hint
 
 
+def _bundled_dirs() -> List[Path]:
+    """Directories that may hold an FFmpeg shipped inside a frozen build.
+
+    A packaged SwiftCut can carry its own ffmpeg/ffprobe so it works on a
+    machine with nothing installed; those win over whatever is on PATH,
+    because they are the binaries the build was tested against.
+    """
+    if not getattr(sys, "frozen", False):
+        return []
+    exe_dir = Path(sys.executable).resolve().parent
+    return [exe_dir / "ffmpeg" / "bin", exe_dir / "ffmpeg", exe_dir,
+            exe_dir / "_internal" / "ffmpeg", exe_dir / "_internal"]
+
+
 def _find_tool(name: str) -> Optional[str]:
-    """Locate *name* on PATH, falling back to common install directories."""
+    """Locate *name*: bundled copy first, then PATH, then common install dirs."""
+    exe = f"{name}.exe" if platform.system() == "Windows" else name
+
+    for folder in _bundled_dirs():
+        candidate = folder / exe
+        if candidate.is_file():
+            return str(candidate)
+
     found = shutil.which(name)
     if found:
         return found
+
     if platform.system() == "Windows":
-        exe = f"{name}.exe"
         for folder in _WINDOWS_FALLBACKS:
             if not folder:
                 continue

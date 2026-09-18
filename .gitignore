@@ -11,3 +11,7 @@ dist/
 *.log
 swiftcut_out/
 .pytest_cache/
+
+# Build artefacts from build_exe.py
+/SwiftCut.exe
+*.spec

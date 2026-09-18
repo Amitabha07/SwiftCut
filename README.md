@@ -133,6 +133,63 @@ python -m swiftcut             # equivalent
 
 ---
 
+## Double-click to start
+
+If you would rather not touch a terminal, SwiftCut ships a launcher that sets
+everything up by itself the first time it runs.
+
+### The zero-build option
+
+Double-click **`SwiftCut.bat`**. That's it — no build step, nothing to install
+first. On the very first run it finds your Python, creates a private `.venv`,
+installs `requirements.txt`, offers to download FFmpeg if it is missing, and
+starts the app, showing a small progress window throughout. Every later launch
+skips all of that and opens the app directly, with no window flash.
+
+### Building `SwiftCut.exe`
+
+```bash
+python build_exe.py                          # ~12 MB launcher (default)
+python build_exe.py --bundled                # ~245 MB self-contained app
+python build_exe.py --bundled --with-ffmpeg  # ~440 MB, FFmpeg included
+```
+
+| | `--launcher` (default) | `--bundled` |
+|---|---|---|
+| Size | ~12 MB | ~245 MB (~440 MB with FFmpeg) |
+| Needs Python installed? | **Yes**, 3.10+ | **No** — nothing at all |
+| First run | creates `.venv`, installs dependencies (~20 s) | starts immediately |
+| Later runs | instant | instant |
+| Picks up your code edits | **Yes** — it runs the source tree | No — rebuild to update |
+| Best for | your own machine, developers | releasing to other people |
+
+**Which one?** If the target PC has no Python, you need `--bundled` — the
+launcher cannot bootstrap without an interpreter to bootstrap *from*. You still
+build it on a machine that has Python, then copy the finished `dist/SwiftCut`
+folder across.
+
+`--with-ffmpeg` copies this machine's `ffmpeg.exe` and `ffprobe.exe` into the
+build. A packaged app looks for those next to itself **before** consulting
+`PATH`, so exporting works on a PC with nothing installed at all. Leave the flag
+off to save ~195 MB, and the app will ask the user to install FFmpeg instead.
+
+The launcher build writes a single `SwiftCut.exe` and copies it next to the
+project. The bundled build produces a `dist/SwiftCut/` folder — ship the whole
+folder; `SwiftCut.exe` inside it is the entry point. Add `--onefile` for one
+portable file (slower to start, since it unpacks itself each time), or
+`--console` to keep a terminal open for debugging.
+
+Packaged builds have no console, so if something goes wrong run
+`SwiftCut.exe --diagnostics`. It writes `swiftcut-diagnostics.txt` next to the
+executable listing the detected FFmpeg, encoder, OpenCV and Qt versions.
+
+> The launcher re-installs dependencies automatically whenever
+> `requirements.txt` changes — it stores that file's hash in the venv — so
+> pulling an update that adds a package just works. If the app fails to start it
+> shows the actual error instead of silently doing nothing.
+
+---
+
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -174,6 +231,9 @@ SwiftCut/
 ├── tests/
 │   └── test_engine.py         # pure-function tests for the command builders
 ├── main.py                    # entrypoint
+├── launcher.py                # first-run bootstrapper (stdlib only)
+├── build_exe.py               # PyInstaller build: launcher or bundled app
+├── SwiftCut.bat               # double-click launcher, no build needed
 ├── requirements.txt
 └── README.md
 ```
