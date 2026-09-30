@@ -71,6 +71,13 @@ class CollapsibleBox(QWidget):
         """Layout to add the card's contents to."""
         return self._layout
 
+    def set_title(self, title: str) -> None:
+        """Re-label the header (used when the UI language changes)."""
+        self._button.setText(title.replace("&", "&&"))
+
+    def title(self) -> str:
+        return self._button.text().replace("&&", "&")
+
     def addWidget(self, widget: QWidget) -> None:
         self._layout.addWidget(widget)
 
@@ -141,6 +148,14 @@ class SliderRow(QWidget):
 
     def setValue(self, value: int) -> None:
         self.slider.setValue(value)
+        # Refresh explicitly: callers often block the slider's signals while
+        # setting it programmatically, which would otherwise leave the tag
+        # showing the previous value.
+        self._refresh(self.slider.value())
+
+    def setRange(self, minimum: int, maximum: int) -> None:
+        self.slider.setRange(minimum, maximum)
+        self._refresh(self.slider.value())      # the value may have been clamped
 
 
 class VideoCanvas(QWidget):

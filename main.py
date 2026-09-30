@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             "Install the dependencies first:\n\n    pip install -r requirements.txt")
 
     try:
+        from swiftcut.ui.i18n import init_language
         from swiftcut.ui.main_window import MainWindow
         from swiftcut.ui.styles import apply_theme
     except ImportError as exc:
@@ -92,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationDisplayName("SwiftCut")
     app.setOrganizationName("SwiftCut")
     apply_theme(app)
+    # Remembered choice, else the system locale, else English. Must happen
+    # before MainWindow is built so the first paint is already translated.
+    init_language()
 
     icon_path = Path(__file__).resolve().parent / "swiftcut" / "assets" / "icon.png"
     if icon_path.exists():

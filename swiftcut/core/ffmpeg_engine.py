@@ -23,7 +23,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -149,46 +149,198 @@ def ffmpeg_version(ffmpeg: Optional[str] = None) -> str:
         return "unknown version"
 
 
-#: Encoders that accept ``-crf`` (constant quality). Anything else gets ``-q:v``.
-CRF_ENCODERS = {"libx264", "libx265", "libvpx-vp9", "libaom-av1", "libsvtav1"}
-
-#: Encoders that accept the x264-style ``-preset`` speed knob.
-PRESET_ENCODERS = {"libx264", "libx265", "libsvtav1"}
-
-#: Preference order when picking an encoder for the current FFmpeg build.
-ENCODER_PREFERENCE = ["libx264", "libopenh264", "libx265", "mpeg4"]
-
-_encoder_cache: dict = {}
+#: Names of the balance presets every profile provides values for.
+BALANCE_PRESETS = ("Web Fast", "Balanced", "Archival Quality")
 
 
-def available_encoders(ffmpeg: Optional[str] = None) -> set:
-    """Set of video encoder names this FFmpeg build can actually use.
+# eq=False keeps identity hashing: the dict fields would make a generated
+# __hash__ raise TypeError the first time a profile was put in a set.
+@dataclass(frozen=True, eq=False)
+class EncoderProfile:
+    """How to drive one FFmpeg video encoder *in its own vocabulary*.
+
+    Encoders disagree about almost everything: x264 takes a named ``-preset``,
+    SVT-AV1 a numbered one, libvpx and libaom a ``-cpu-used`` number where a
+    *higher* value is *faster*; quality scales differ too (x264 CRF 23 is not
+    VP9 CRF 23). A profile captures those differences so the UI can offer each
+    encoder's real options and nothing is translated behind the user's back.
+    """
+
+    encoder: str                         # FFmpeg encoder name, e.g. "libx264"
+    codec: str                           # human family name, e.g. "H.264 / AVC"
+    quality_flag: str                    # "-crf", or "-q:v" for mpeg4
+    quality_limits: Tuple[int, int]      # every value the encoder accepts
+    quality_range: Tuple[int, int]       # the practical slice the slider shows
+    quality_presets: Dict[str, int]      # per BALANCE_PRESETS
+    speed_flag: Optional[str]            # "-preset", "-cpu-used", or None
+    speed_options: Tuple[str, ...]       # fastest -> slowest; () if no speed knob
+    speed_presets: Dict[str, str]        # per BALANCE_PRESETS
+    containers: Tuple[str, ...]          # first entry is the default
+    fixed_args: Tuple[str, ...] = ()     # always passed after the quality flag
+    hevc_tag: bool = False               # tag HEVC as hvc1 in MP4/MOV for Apple
+
+    @property
+    def has_speed(self) -> bool:
+        return bool(self.speed_flag and self.speed_options)
+
+    @property
+    def default_quality(self) -> int:
+        return self.quality_presets["Balanced"]
+
+    @property
+    def default_speed(self) -> str:
+        return self.speed_presets.get("Balanced", "")
+
+    def clamp_quality(self, value: float) -> int:
+        low, high = self.quality_limits
+        return max(low, min(high, int(round(value))))
+
+    def valid_speed(self, value: str) -> str:
+        """*value* if this encoder understands it, else the Balanced speed.
+
+        Stops a speed from one encoder leaking into another - "medium" means
+        nothing to libvpx, and SVT-AV1 rejects it outright.
+        """
+        return value if value in self.speed_options else self.default_speed
+
+    def container_args(self, container: str) -> List[str]:
+        if self.hevc_tag and container.lower() in (".mp4", ".mov"):
+            return ["-tag:v", "hvc1"]
+        return []
+
+    def video_args(self, quality: float, speed: str, container: str) -> List[str]:
+        """Everything after ``-c:v <encoder>`` for this encoder."""
+        args = [self.quality_flag, str(self.clamp_quality(quality)), *self.fixed_args]
+        if self.has_speed:
+            args += [self.speed_flag, self.valid_speed(speed)]
+        return args + self.container_args(container)
+
+
+_X26X_SPEEDS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
+                "medium", "slow", "slower", "veryslow")
+
+#: Every encoder SwiftCut knows how to drive, in default-preference order.
+#:
+#: The values were checked against FFmpeg 9.0.1 rather than taken on faith:
+#: * speed options are only listed if each step is really slower than the
+#:   last - libvpx ``cpu-used 5`` measured *slower* than 4, and libaom 7-8
+#:   are identical to 6 in good-quality mode, so neither is offered;
+#: * Web Fast / Balanced / Archival land in the same SSIM tier for every
+#:   encoder (roughly 0.985-0.994 / 0.992-0.997 / 0.997-0.999 on a 720p test).
+#: ``-b:v 0`` requests pure constant quality from libvpx/libaom. FFmpeg 9 does
+#: this already, but older builds cap the bitrate without it.
+ENCODER_PROFILES: Tuple[EncoderProfile, ...] = (
+    EncoderProfile(
+        encoder="libx264", codec="H.264 / AVC",
+        quality_flag="-crf", quality_limits=(0, 51), quality_range=(18, 32),
+        quality_presets={"Web Fast": 28, "Balanced": 23, "Archival Quality": 18},
+        speed_flag="-preset", speed_options=_X26X_SPEEDS,
+        speed_presets={"Web Fast": "veryfast", "Balanced": "medium",
+                       "Archival Quality": "slow"},
+        containers=(".mp4", ".mkv", ".mov"),
+    ),
+    EncoderProfile(
+        encoder="libx265", codec="H.265 / HEVC",
+        quality_flag="-crf", quality_limits=(0, 51), quality_range=(20, 38),
+        quality_presets={"Web Fast": 32, "Balanced": 28, "Archival Quality": 22},
+        speed_flag="-preset", speed_options=_X26X_SPEEDS,
+        speed_presets={"Web Fast": "veryfast", "Balanced": "medium",
+                       "Archival Quality": "slow"},
+        containers=(".mp4", ".mkv", ".mov"),
+        hevc_tag=True,
+    ),
+    EncoderProfile(
+        encoder="libsvtav1", codec="AV1",
+        quality_flag="-crf", quality_limits=(1, 63), quality_range=(15, 50),
+        quality_presets={"Web Fast": 38, "Balanced": 32, "Archival Quality": 24},
+        speed_flag="-preset", speed_options=("12", "10", "8", "6", "4"),
+        speed_presets={"Web Fast": "10", "Balanced": "8", "Archival Quality": "6"},
+        containers=(".mp4", ".mkv", ".webm"),
+    ),
+    EncoderProfile(
+        encoder="libaom-av1", codec="AV1",
+        quality_flag="-crf", quality_limits=(0, 63), quality_range=(15, 50),
+        quality_presets={"Web Fast": 38, "Balanced": 32, "Archival Quality": 24},
+        speed_flag="-cpu-used", speed_options=("6", "5", "4"),
+        speed_presets={"Web Fast": "6", "Balanced": "6", "Archival Quality": "4"},
+        containers=(".mp4", ".mkv", ".webm"),
+        fixed_args=("-b:v", "0", "-row-mt", "1"),
+    ),
+    EncoderProfile(
+        encoder="libvpx-vp9", codec="VP9",
+        quality_flag="-crf", quality_limits=(0, 63), quality_range=(15, 50),
+        quality_presets={"Web Fast": 38, "Balanced": 32, "Archival Quality": 24},
+        speed_flag="-cpu-used", speed_options=("4", "3", "2", "1", "0"),
+        speed_presets={"Web Fast": "4", "Balanced": "3", "Archival Quality": "1"},
+        containers=(".webm", ".mkv", ".mp4"),
+        fixed_args=("-b:v", "0", "-deadline", "good", "-row-mt", "1"),
+    ),
+    EncoderProfile(
+        encoder="mpeg4", codec="MPEG-4 Part 2",
+        quality_flag="-q:v", quality_limits=(1, 31), quality_range=(2, 15),
+        quality_presets={"Web Fast": 8, "Balanced": 5, "Archival Quality": 3},
+        speed_flag=None, speed_options=(), speed_presets={},
+        containers=(".mp4", ".mkv", ".mov"),
+    ),
+)
+
+_PROFILES_BY_ENCODER: Dict[str, EncoderProfile] = {p.encoder: p for p in ENCODER_PROFILES}
+
+#: Preference order when picking a default for the current FFmpeg build.
+ENCODER_PREFERENCE = [p.encoder for p in ENCODER_PROFILES]
+
+#: Containers that only accept a subset of audio codecs.
+_WEBM_AUDIO = ("libopus", "libvorbis", "opus", "vorbis")
+
+_encoder_cache: Dict[str, Dict[str, str]] = {}
+
+
+def encoder_profile(encoder: str) -> Optional[EncoderProfile]:
+    """The profile for an FFmpeg encoder name, or ``None`` if unsupported."""
+    return _PROFILES_BY_ENCODER.get(encoder)
+
+
+def _encoder_table(ffmpeg: Optional[str] = None) -> Dict[str, str]:
+    """``{encoder name: 'V' | 'A' | 'S'}`` for everything this build can encode.
 
     Minimal / LGPL FFmpeg builds ship without libx264, and passing ``-crf`` to
-    an encoder that does not define it is a hard error, not a warning - so the
-    encoder has to be chosen from what is really there.
+    an encoder that does not define it is a hard error, not a warning - so
+    encoders have to be offered from what is really there.
     """
     exe = ffmpeg or find_ffmpeg()
     if not exe:
-        return set()
+        return {}
     if exe in _encoder_cache:
         return _encoder_cache[exe]
 
-    names = set()
+    table: Dict[str, str] = {}
     try:
         out = subprocess.run([exe, "-hide_banner", "-encoders"], capture_output=True,
                              text=True, timeout=20, **_no_window()).stdout
+        in_listing = False
         for line in out.splitlines():
             stripped = line.strip()
-            if stripped.startswith("V") and " " in stripped:
-                parts = stripped.split()
-                if len(parts) >= 2:
-                    names.add(parts[1])
+            if stripped.startswith("------"):
+                in_listing = True               # the legend above is not encoders
+                continue
+            parts = stripped.split()
+            if in_listing and len(parts) >= 2 and parts[0][:1] in ("V", "A", "S"):
+                table[parts[1]] = parts[0][0]
     except Exception:  # pragma: no cover - diagnostics only
         pass
 
-    _encoder_cache[exe] = names
-    return names
+    _encoder_cache[exe] = table
+    return table
+
+
+def available_encoders(ffmpeg: Optional[str] = None) -> set:
+    """Video encoder names this FFmpeg build can actually use."""
+    return {name for name, kind in _encoder_table(ffmpeg).items() if kind == "V"}
+
+
+def available_audio_encoders(ffmpeg: Optional[str] = None) -> set:
+    """Audio encoder names this FFmpeg build can actually use."""
+    return {name for name, kind in _encoder_table(ffmpeg).items() if kind == "A"}
 
 
 def pick_video_encoder(ffmpeg: Optional[str] = None,
@@ -198,15 +350,19 @@ def pick_video_encoder(ffmpeg: Optional[str] = None,
     if not names:
         return preferred                     # cannot tell; assume the usual build
     for candidate in [preferred, *ENCODER_PREFERENCE]:
-        if candidate in names:
+        if candidate in names and candidate in _PROFILES_BY_ENCODER:
             return candidate
     return preferred
 
 
-def crf_to_qscale(crf: int) -> int:
-    """Map a CRF value (18 best .. 32 worst) onto ``-q:v`` (2 best .. 12 worst)."""
-    crf = max(18, min(32, int(crf)))
-    return int(round(2 + (crf - 18) * 10 / 14))
+def audio_codec_for(container: str, ffmpeg: Optional[str] = None) -> str:
+    """The audio codec a container can hold: Opus (or Vorbis) for WebM, else AAC."""
+    if container.lower() != ".webm":
+        return "aac"
+    audio = available_audio_encoders(ffmpeg)
+    if not audio or "libopus" in audio:
+        return "libopus"
+    return "libvorbis" if "libvorbis" in audio else "libopus"
 
 
 def _no_window() -> dict:
@@ -394,17 +550,6 @@ SPEED_PRESETS = [("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0), ("8x", 8.
 #: Resolution dropdown: label -> target height (0 keeps the source height).
 RESOLUTION_PRESETS = [("Original", 0), ("1080p", 1080), ("720p", 720), ("480p", 480)]
 
-#: Quality balance presets -> (crf, x264 preset, description).
-QUALITY_PRESETS = {
-    "Web Fast":         (28, "veryfast", "Smaller files, quick encode - good for sharing."),
-    "Balanced":         (23, "medium",   "Sensible default for most footage."),
-    "Archival Quality": (18, "slow",     "Near-transparent quality, large files."),
-    "Custom":           (23, "medium",   "Drive CRF and preset yourself."),
-}
-
-X264_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast",
-                "medium", "slow", "slower", "veryslow"]
-
 AUDIO_MODES = ("resample", "mute", "drop_pitch")
 
 
@@ -480,24 +625,47 @@ class EncodeTask:
 
 @dataclass
 class ExportSettings:
-    """Everything the sidebar can configure for a video export."""
+    """Everything the sidebar can configure for a video export.
+
+    ``crf`` and ``preset`` are in the *selected encoder's own units*: quality is
+    a CRF (or ``q:v`` for mpeg4), and speed is whatever that encoder calls it -
+    an x264/x265 preset name, an SVT-AV1 preset number, or a libvpx/libaom
+    ``cpu-used`` value. See :data:`ENCODER_PROFILES`.
+    """
 
     speed: float = 1.0
     audio_mode: str = "resample"          # resample | mute | drop_pitch
     scale_height: int = 0                 # 0 = keep original
-    crf: int = 23
-    preset: str = "medium"
+    crf: int = 23                         # quality, on the encoder's native scale
+    preset: str = "medium"                # encoder speed, in its own vocabulary
     video_codec: str = "libx264"
     audio_codec: str = "aac"
     audio_bitrate: str = "192k"
     container: str = ".mp4"
 
-    def clamped_crf(self) -> int:
-        return max(0, min(51, int(self.crf)))
+    def profile(self) -> EncoderProfile:
+        """The encoder profile, validated against the chosen container."""
+        profile = encoder_profile(self.video_codec)
+        if profile is None:
+            supported = ", ".join(p.encoder for p in ENCODER_PROFILES)
+            raise ValueError(f"Unsupported video encoder {self.video_codec!r}; "
+                             f"expected one of: {supported}")
+        if self.container.lower() not in profile.containers:
+            raise ValueError(f"{profile.codec} ({profile.encoder}) cannot be written "
+                             f"to {self.container}; use one of "
+                             f"{', '.join(profile.containers)}")
+        return profile
 
 
 _BASE_FLAGS = ["-hide_banner", "-nostdin", "-loglevel", "error",
                "-progress", "pipe:1", "-nostats", "-y"]
+
+
+def _mux_args(container: str) -> List[str]:
+    """Muxer options: +faststart moves the MP4/MOV index up front for streaming."""
+    if container.lower() in (".mp4", ".mov"):
+        return ["-movflags", "+faststart"]
+    return []
 
 
 def build_clip_task(src: Path, dst: Path, settings: ExportSettings,
@@ -505,11 +673,15 @@ def build_clip_task(src: Path, dst: Path, settings: ExportSettings,
                     duration: Optional[float] = None,
                     has_audio: bool = True,
                     label: str = "") -> EncodeTask:
-    """Build a single re-encode task: optional trim + speed + scale + CRF.
+    """Build a single re-encode task: optional trim + speed + scale + quality.
 
     Input-side ``-ss``/``-t`` is used: modern FFmpeg seeks accurately there and
     decodes far less of the file than output-side seeking would.
+
+    Raises ``ValueError`` for an unknown encoder or a container it cannot use.
     """
+    profile = settings.profile()
+    container = settings.container.lower()
     args: List[str] = list(_BASE_FLAGS)
 
     if start is not None and start > 0:
@@ -530,23 +702,21 @@ def build_clip_task(src: Path, dst: Path, settings: ExportSettings,
         if af:
             args += ["-af", ",".join(af)]
 
-    args += ["-c:v", settings.video_codec]
-    # Only pass quality flags the chosen encoder actually defines; FFmpeg
-    # aborts with "Unrecognized option" rather than warning otherwise.
-    if settings.video_codec in CRF_ENCODERS:
-        args += ["-crf", str(settings.clamped_crf())]
-    else:
-        args += ["-q:v", str(crf_to_qscale(settings.crf))]
-    if settings.video_codec in PRESET_ENCODERS:
-        args += ["-preset", settings.preset]
-    args += ["-pix_fmt", "yuv420p"]
+    # The profile emits only flags this encoder defines - FFmpeg aborts with
+    # "Unrecognized option" rather than warning if handed another encoder's.
+    args += ["-c:v", profile.encoder,
+             *profile.video_args(settings.crf, settings.preset, container),
+             "-pix_fmt", "yuv420p"]
 
     if not mute:
-        args += ["-c:a", settings.audio_codec, "-b:a", settings.audio_bitrate]
+        audio = settings.audio_codec
+        if container == ".webm" and audio not in _WEBM_AUDIO:
+            audio = "libopus"                   # WebM only carries Opus or Vorbis
+        args += ["-c:a", audio, "-b:a", settings.audio_bitrate]
 
-    # Reset timestamps so trimmed clips start at zero, and put the moov atom
-    # first so the result streams / scrubs immediately.
-    args += ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(dst)]
+    # Reset timestamps so trimmed clips start at zero; for MP4/MOV also move
+    # the index up front so the result streams / scrubs immediately.
+    args += ["-avoid_negative_ts", "make_zero", *_mux_args(container), str(dst)]
 
     src_duration = duration if duration else 0.0
     out_duration = src_duration / settings.speed if src_duration else 0.0
@@ -555,15 +725,16 @@ def build_clip_task(src: Path, dst: Path, settings: ExportSettings,
 
 
 def build_concat_task(parts: Sequence[Path], dst: Path, out_duration: float = 0.0,
-                      label: str = "") -> EncodeTask:
+                      label: str = "", extra_args: Sequence[str] = ()) -> EncodeTask:
     """Stitch already-encoded *parts* together with the concat demuxer.
 
     All parts share one encoder configuration, so this is a stream copy: fast
-    and lossless.
+    and lossless. *extra_args* carries per-codec output options that a copy
+    must repeat, such as the ``hvc1`` tag HEVC needs to play on Apple devices.
     """
     args = list(_BASE_FLAGS) + [
         "-f", "concat", "-safe", "0", "-i", CONCAT_LIST_TOKEN,
-        "-c", "copy", "-movflags", "+faststart", str(dst),
+        "-c", "copy", *extra_args, *_mux_args(dst.suffix), str(dst),
     ]
     return EncodeTask(label=label or f"Merge -> {dst.name}", args=args, output=dst,
                       out_duration=out_duration, concat_inputs=list(parts),
@@ -580,7 +751,11 @@ def build_export_plan(src: Path, out_dir: Path, settings: ExportSettings,
     * no segments            -> a single whole-file task
     * segments, merge=False  -> one ``*_clip_01.mp4`` per segment
     * segments, merge=True   -> temp parts, then one concatenated output
+
+    Raises ``ValueError`` up front for an unsupported encoder/container pair,
+    before a merge has created its temporary directory.
     """
+    profile = settings.profile()
     out_dir = Path(out_dir)
     base = sanitize_stem(stem or src.stem)
     ext = settings.container
@@ -620,7 +795,8 @@ def build_export_plan(src: Path, out_dir: Path, settings: ExportSettings,
 
     total = sum(max(end - start, 0.0) for start, end in ordered) / settings.speed
     dst = unique_path(out_dir / f"{base}_merged{tag}{ext}")
-    merge_task = build_concat_task(parts, dst, total, label=f"Merge -> {dst.name}")
+    merge_task = build_concat_task(parts, dst, total, label=f"Merge -> {dst.name}",
+                                   extra_args=profile.container_args(ext))
     merge_task.cleanup = parts + [temp_dir]
     tasks.append(merge_task)
     return tasks

@@ -17,7 +17,7 @@ import pytest
 from swiftcut.core.ffmpeg_engine import (ExportSettings, atempo_chain,
                                          build_audio_filters, build_clip_task,
                                          build_export_plan, build_video_filters,
-                                         crf_to_qscale, format_frame_stamp,
+                                         format_frame_stamp,
                                          format_size, format_timecode,
                                          sanitize_stem, unique_path)
 
@@ -110,21 +110,14 @@ def test_crf_encoders_get_crf_and_preset():
     assert task.args[task.args.index("-preset") + 1] == "slow"
 
 
-def test_non_crf_encoders_fall_back_to_qscale():
-    # FFmpeg aborts on -crf for encoders that do not define it, so builds
-    # without libx264 must get -q:v instead.
+def test_mpeg4_uses_its_native_qscale():
+    # mpeg4 has no -crf or -preset (FFmpeg aborts on unknown options), so its
+    # quality value is passed straight through as -q:v on its own 1-31 scale.
     task = build_clip_task(SRC, Path("out.mp4"),
-                           ExportSettings(crf=25, video_codec="mpeg4"))
+                           ExportSettings(crf=5, video_codec="mpeg4"))
     assert "-crf" not in task.args
     assert "-preset" not in task.args
-    assert task.args[task.args.index("-q:v") + 1] == str(crf_to_qscale(25))
-
-
-def test_crf_to_qscale_endpoints():
-    assert crf_to_qscale(18) == 2
-    assert crf_to_qscale(32) == 12
-    assert crf_to_qscale(0) == 2        # clamped
-    assert crf_to_qscale(99) == 12      # clamped
+    assert task.args[task.args.index("-q:v") + 1] == "5"
 
 
 def test_progress_is_always_requested():

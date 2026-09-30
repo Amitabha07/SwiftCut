@@ -1,13 +1,19 @@
-"""SwiftCut main window: three-zone workspace assembly and all wiring."""
+"""SwiftCut main window: three-zone workspace assembly and all wiring.
+
+Every user-visible string goes through :func:`swiftcut.ui.i18n.tr`. Widgets are
+registered as they are built (see :meth:`MainWindow._t`), so switching language
+re-applies the whole UI in place - no restart, no rebuilt layout.
+"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSlot
-from PyQt6.QtGui import QAction, QDesktopServices, QImage, QKeySequence, QShortcut
+from PyQt6.QtGui import (QAction, QActionGroup, QDesktopServices, QImage,
+                         QKeySequence, QShortcut)
 from PyQt6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox,
                              QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -16,16 +22,18 @@ from PyQt6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboB
                              QRadioButton, QScrollArea, QSizePolicy, QSpinBox,
                              QSplitter, QTabWidget, QVBoxLayout, QWidget)
 
-from ..core.ffmpeg_engine import (AUDIO_MODES, IMAGE_EXTENSIONS, QUALITY_PRESETS,
+from ..core.ffmpeg_engine import (AUDIO_MODES, ENCODER_PROFILES, IMAGE_EXTENSIONS,
                                   RESOLUTION_PRESETS, SPEED_PRESETS,
-                                  VIDEO_EXTENSIONS, X264_PRESETS, ExportSettings,
+                                  VIDEO_EXTENSIONS, EncoderProfile, ExportSettings,
                                   FFmpegNotFoundError, FFmpegWorker, ImageBatchWorker,
-                                  ImageSettings, MediaInfo, build_export_plan,
-                                  find_ffmpeg, find_ffprobe, ffmpeg_version,
-                                  pick_video_encoder,
+                                  ImageSettings, MediaInfo, audio_codec_for,
+                                  available_encoders, build_export_plan,
+                                  encoder_profile, find_ffmpeg, find_ffprobe,
+                                  ffmpeg_version, pick_video_encoder,
                                   format_frame_stamp, format_size, format_timecode,
                                   probe_media, sanitize_stem)
 from ..core.frame_reader import DecoderThread
+from .i18n import (LANGUAGES, current_language, language_name, set_language, tr)
 from .styles import COLORS
 from .timeline import TimelineWidget
 from .widgets import CollapsibleBox, SliderRow, VideoCanvas, section_label, separator
@@ -38,10 +46,43 @@ SIDEBAR_WIDTH = 384
 MIN_SPEED = 0.1
 MAX_SPEED = 20.0
 
-AUDIO_MODE_LABELS = [
-    ("Resample (keep pitch)", "resample"),
-    ("Mute audio", "mute"),
-    ("Shift pitch with speed", "drop_pitch"),
+#: ``(translation key, engine value)`` - the engine value never gets translated,
+#: so the combo can be relabelled without touching what the exporter receives.
+AUDIO_MODE_ITEMS = [
+    ("audio.resample", "resample"),
+    ("audio.mute", "mute"),
+    ("audio.pitch", "drop_pitch"),
+]
+
+QUALITY_PRESET_ITEMS = [
+    ("quality.web_fast", "Web Fast"),
+    ("quality.balanced", "Balanced"),
+    ("quality.archival", "Archival Quality"),
+    ("quality.custom", "Custom"),
+]
+
+QUALITY_NOTE_KEYS = {
+    "Web Fast": "quality.web_fast.note",
+    "Balanced": "quality.balanced.note",
+    "Archival Quality": "quality.archival.note",
+    "Custom": "quality.custom.note",
+}
+
+#: One-line guidance shown under the codec picker, per encoder.
+CODEC_NOTE_KEYS = {
+    "libx264": "codec.h264.note",
+    "libx265": "codec.h265.note",
+    "libsvtav1": "codec.av1_svt.note",
+    "libaom-av1": "codec.av1_aom.note",
+    "libvpx-vp9": "codec.vp9.note",
+    "mpeg4": "codec.mpeg4.note",
+}
+
+IMAGE_FORMAT_ITEMS = [
+    ("img.keep_original", "Keep original"),
+    ("", "WebP"),
+    ("", "JPEG"),
+    ("", "PNG"),
 ]
 
 
@@ -68,8 +109,14 @@ class MainWindow(QMainWindow):
 
         self.ffmpeg_path = find_ffmpeg()
         self.ffprobe_path = find_ffprobe()
-        # Resolved against the real FFmpeg build in _startup_checks().
-        self.video_encoder = "libx264"
+        # Which encoders this FFmpeg build really has; None until probed in
+        # _startup_checks(), meaning "unknown - offer everything".
+        self._available_encoders: Optional[set] = None
+
+        # Translation registries, populated by _t / _t_items / _t_tab.
+        self._translatables: List[Tuple[QWidget, str, str, Optional[Callable], dict]] = []
+        self._translatable_items: List[Tuple[QComboBox, Sequence[Tuple[str, object]]]] = []
+        self._translatable_tabs: List[Tuple[QTabWidget, int, str]] = []
 
         self._build_ui()
         self._build_menu()
@@ -77,9 +124,124 @@ class MainWindow(QMainWindow):
         # Populate the estimate labels straight away, so the cards do not show
         # empty placeholder strips before the first clip is opened.
         self._update_estimates()
+        self._refresh_dynamic_text()
         self._refresh_controls()
 
         QTimer.singleShot(0, self._startup_checks)
+
+    # ================================================================== #
+    # Translation plumbing
+    # ================================================================== #
+
+    def _t(self, widget, key: str, setter: str = "setText",
+           transform: Optional[Callable[[str], str]] = None, **fmt):
+        """Set a translated string on *widget* and remember how to redo it."""
+        self._translatables.append((widget, key, setter, transform, fmt))
+        self._apply_translation(widget, key, setter, transform, fmt)
+        return widget
+
+    @staticmethod
+    def _apply_translation(widget, key: str, setter: str,
+                           transform: Optional[Callable[[str], str]], fmt: dict) -> None:
+        text = tr(key, **fmt)
+        if transform is not None:
+            text = transform(text)
+        getattr(widget, setter)(text)
+
+    def _t_items(self, combo: QComboBox, entries: Sequence[Tuple[str, object]]) -> QComboBox:
+        """Fill a combo with translated labels while keeping stable item data.
+
+        The data is what the rest of the app reads, so relabelling the combo
+        can never change what gets exported.
+        """
+        combo.clear()
+        for key, data in entries:
+            combo.addItem(tr(key) if key else str(data), data)
+        self._translatable_items.append((combo, list(entries)))
+        return combo
+
+    def _t_tab(self, tabs: QTabWidget, index: int, key: str) -> None:
+        tabs.setTabText(index, tr(key))
+        self._translatable_tabs.append((tabs, index, key))
+
+    def _t_section(self, key: str) -> QLabel:
+        """An uppercase micro-heading that re-translates itself."""
+        return self._t(section_label(""), key, transform=str.upper)
+
+    def retranslate(self) -> None:
+        """Re-apply every registered string in the current language."""
+        for widget, key, setter, transform, fmt in self._translatables:
+            try:
+                self._apply_translation(widget, key, setter, transform, fmt)
+            except RuntimeError:
+                continue                        # the widget is gone; skip it
+
+        for combo, entries in self._translatable_items:
+            try:
+                blocked = combo.blockSignals(True)
+                for index, (key, data) in enumerate(entries):
+                    if key:
+                        combo.setItemText(index, tr(key))
+                combo.blockSignals(blocked)
+            except RuntimeError:
+                continue
+
+        for tabs, index, key in self._translatable_tabs:
+            try:
+                tabs.setTabText(index, tr(key))
+            except RuntimeError:
+                continue
+
+        # Anything computed rather than registered.
+        self._refresh_codec_text()
+        self._refresh_dynamic_text()
+        self._update_estimates()
+        self._update_play_button()
+        self._update_timecode()
+        self._refresh_controls()
+        self.timeline.update()
+
+    def _refresh_dynamic_text(self) -> None:
+        """Re-render labels whose content depends on current state."""
+        if self.media is not None:
+            self.file_label.setText(self.media.path.name)
+        else:
+            self.file_label.setText(tr("label.no_file"))
+            self.media_label.setText("")
+
+        if self.media is not None and self.frame_count > 0:
+            self.media_label.setText(tr(
+                "label.media_info", width=self.media.width, height=self.media.height,
+                fps=f"{self.fps:.3f}", frames=self.frame_count,
+                duration=format_timecode(self.frame_count / self.fps if self.fps else 0.0,
+                                         True)))
+
+        if self.ffmpeg_path:
+            self.ffmpeg_badge.setText(tr("badge.ffmpeg",
+                                         version=ffmpeg_version(self.ffmpeg_path)))
+            self.ffmpeg_badge.setStyleSheet(f"color: {COLORS['success']};")
+        else:
+            self.ffmpeg_badge.setText(tr("badge.ffmpeg_missing"))
+            self.ffmpeg_badge.setStyleSheet(f"color: {COLORS['danger']};")
+
+        if self.current_image is None:
+            self.canvas.set_placeholder(tr("canvas.drop_title"), tr("canvas.drop_sub"))
+
+        self._refresh_quality_note()
+
+        if not self._job_running():
+            self.status_label.setText(tr("status.ready"))
+
+    def _refresh_quality_note(self) -> None:
+        """The note under the quality slider describes the balance preset."""
+        key = QUALITY_NOTE_KEYS.get(self._current_quality_key(), "quality.balanced.note")
+        self.quality_note.setText(tr(key))
+
+    def _set_language(self, code: str) -> None:
+        if not set_language(code):
+            return
+        self.retranslate()
+        self.log(tr("log.language", name=language_name(code)))
 
     # ================================================================== #
     # Construction
@@ -124,6 +286,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(self._build_file_row())
 
         self.canvas = VideoCanvas(panel)
+        self.canvas.set_placeholder(tr("canvas.drop_title"), tr("canvas.drop_sub"))
         self.canvas.filesDropped.connect(self._handle_dropped_files)
         self.canvas.clicked.connect(lambda: self.canvas.setFocus())
         layout.addWidget(self.canvas, 1)
@@ -137,12 +300,13 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(10)
 
-        self.open_button = QPushButton("  Open Video")
+        self.open_button = QPushButton()
+        self._t(self.open_button, "btn.open_video")
         self.open_button.setObjectName("Primary")
         self.open_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.open_button.clicked.connect(self.open_video_dialog)
 
-        self.file_label = QLabel("No file loaded")
+        self.file_label = QLabel(tr("label.no_file"))
         self.file_label.setObjectName("Heading")
         self.file_label.setSizePolicy(QSizePolicy.Policy.Expanding,
                                       QSizePolicy.Policy.Preferred)
@@ -169,38 +333,42 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(6)
 
-        def transport(text: str, tooltip: str, slot) -> QPushButton:
+        def transport(text: str, tooltip_key: str, slot) -> QPushButton:
             button = QPushButton(text)
             button.setObjectName("Transport")
-            button.setToolTip(tooltip)
+            self._t(button, tooltip_key, "setToolTip")
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.clicked.connect(slot)
             return button
 
-        self.btn_first = transport("|<", "Jump to first frame (Home)",
-                                   lambda: self.seek_frame(0))
-        self.btn_prev = transport("< 1f", "Step back one frame (Left Arrow)",
-                                  lambda: self.step_frames(-1))
-        self.btn_play = transport("Play", "Play / Pause (Space)", self.toggle_playback)
-        self.btn_next = transport("1f >", "Step forward one frame (Right Arrow)",
-                                  lambda: self.step_frames(1))
-        self.btn_last = transport(">|", "Jump to last frame (End)",
+        # The transport glyphs are symbols, so they stay as they are; only the
+        # tooltips and the Play/Pause label need translating.
+        self.btn_first = transport("|<", "tip.first_frame", lambda: self.seek_frame(0))
+        self.btn_prev = transport("< 1f", "tip.prev_frame", lambda: self.step_frames(-1))
+        self.btn_play = QPushButton(tr("btn.play"))
+        self.btn_play.setObjectName("Transport")
+        self.btn_play.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_play.clicked.connect(self.toggle_playback)
+        self.btn_next = transport("1f >", "tip.next_frame", lambda: self.step_frames(1))
+        self.btn_last = transport(">|", "tip.last_frame",
                                   lambda: self.seek_frame(self.frame_count - 1))
 
         self.timecode = QLabel("00:00:00.000 / 00:00:00.000")
         self.timecode.setObjectName("Timecode")
 
-        self.frame_label = QLabel("frame 0 / 0")
+        self.frame_label = QLabel("")
         self.frame_label.setObjectName("Hint")
 
-        self.btn_snapshot = QPushButton("  Save Frame")
-        self.btn_snapshot.setToolTip("Export the displayed frame as PNG/JPG (S)")
+        self.btn_snapshot = QPushButton()
+        self._t(self.btn_snapshot, "btn.save_frame")
+        self._t(self.btn_snapshot, "tip.save_frame", "setToolTip")
         self.btn_snapshot.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_snapshot.clicked.connect(self.save_current_frame)
 
         self.snapshot_format = QComboBox()
-        self.snapshot_format.addItems(["PNG (lossless)", "JPG (quality 95)"])
-        self.snapshot_format.setFixedWidth(130)
+        self._t_items(self.snapshot_format,
+                      [("snapshot.png", "png"), ("snapshot.jpg", "jpg")])
+        self.snapshot_format.setFixedWidth(150)
         self.snapshot_format.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         for widget in (self.btn_first, self.btn_prev, self.btn_play,
@@ -221,8 +389,8 @@ class MainWindow(QMainWindow):
         block.setSpacing(8)
 
         header = QHBoxLayout()
-        header.addWidget(section_label("Segments"))
-        self.segment_summary = QLabel("no segments - the whole clip will be exported")
+        header.addWidget(self._t_section("section.segments"))
+        self.segment_summary = QLabel("")
         self.segment_summary.setObjectName("Hint")
         header.addSpacing(10)
         header.addWidget(self.segment_summary, 1)
@@ -237,25 +405,26 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
 
-        def make(text: str, tooltip: str, slot, object_name: str = "") -> QPushButton:
-            button = QPushButton(text)
+        def make(text_key: str, tooltip_key: str, slot,
+                 object_name: str = "") -> QPushButton:
+            button = QPushButton()
             if object_name:
                 button.setObjectName(object_name)
-            button.setToolTip(tooltip)
+            self._t(button, text_key)
+            self._t(button, tooltip_key, "setToolTip")
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.clicked.connect(slot)
             return button
 
-        self.btn_add_segment = make("+ Add Segment at Playhead",
-                                    "Add a 5 s segment starting at the playhead (A)",
+        self.btn_add_segment = make("btn.add_segment", "tip.add_segment",
                                     self.add_segment)
-        self.btn_set_in = make("Set In", "Trim the selected segment's start to the playhead (I)",
+        self.btn_set_in = make("btn.set_in", "tip.set_in",
                                lambda: self.set_segment_edge("in"))
-        self.btn_set_out = make("Set Out", "Trim the selected segment's end to the playhead (O)",
+        self.btn_set_out = make("btn.set_out", "tip.set_out",
                                 lambda: self.set_segment_edge("out"))
-        self.btn_del_segment = make("Delete Selected", "Remove the selected segment (Del)",
+        self.btn_del_segment = make("btn.delete_segment", "tip.delete_segment",
                                     self.delete_segment, "Danger")
-        self.btn_clear_segments = make("Clear All", "Remove every segment",
+        self.btn_clear_segments = make("btn.clear_segments", "tip.clear_segments",
                                        self.clear_segments, "Danger")
 
         for button in (self.btn_add_segment, self.btn_set_in, self.btn_set_out):
@@ -286,11 +455,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._card_output())
         layout.addStretch(1)
 
+        # Every card exists now, so a codec can be applied: it touches the
+        # quality tab, the speed choices and the Export Mode containers.
+        # Availability is unknown until _startup_checks() probes FFmpeg.
+        self._populate_codecs(None)
+
         scroll.setWidget(holder)
         return scroll
 
     def _card_speed(self) -> CollapsibleBox:
-        card = CollapsibleBox("Speed Multiplier")
+        card = CollapsibleBox("")
+        self._t(card, "card.speed", "set_title")
         body = card.body()
 
         presets = QHBoxLayout()
@@ -298,7 +473,7 @@ class MainWindow(QMainWindow):
         self.speed_group = QButtonGroup(self)
         self.speed_group.setExclusive(True)
         for label, value in SPEED_PRESETS:
-            button = QPushButton(label)
+            button = QPushButton(label)            # "0.5x", "2x" - not translated
             button.setObjectName("Preset")
             button.setCheckable(True)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -310,8 +485,9 @@ class MainWindow(QMainWindow):
 
         custom = QHBoxLayout()
         custom.setSpacing(8)
-        caption = QLabel("Custom")
+        caption = QLabel()
         caption.setObjectName("Hint")
+        self._t(caption, "label.custom")
         self.speed_spin = QDoubleSpinBox()
         self.speed_spin.setRange(MIN_SPEED, MAX_SPEED)
         self.speed_spin.setSingleStep(0.05)
@@ -325,26 +501,24 @@ class MainWindow(QMainWindow):
         custom.addWidget(self.speed_spin)
         body.addLayout(custom)
 
-        self.speed_slider = SliderRow("Playback rate", int(MIN_SPEED * 100),
-                                      int(MAX_SPEED * 100), 100, "x",
+        self.speed_slider = SliderRow("", int(MIN_SPEED * 100), int(MAX_SPEED * 100),
+                                      100, "x",
                                       formatter=lambda v: f"{v / 100:.2f}x")
-        self.speed_slider.slider.setToolTip(
-            f"{MIN_SPEED:g}x to {MAX_SPEED:g}x - drives both the preview and the export")
+        self._t(self.speed_slider.caption, "slider.playback_rate")
+        self._t(self.speed_slider.slider, "tip.playback_rate", "setToolTip",
+                min=f"{MIN_SPEED:g}", max=f"{MAX_SPEED:g}")
         self.speed_slider.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.speed_slider.valueChanged.connect(self._on_speed_slider)
         body.addWidget(self.speed_slider)
 
         body.addWidget(separator())
-        body.addWidget(section_label("Audio"))
+        body.addWidget(self._t_section("section.audio"))
         self.audio_combo = QComboBox()
-        for label, _mode in AUDIO_MODE_LABELS:
-            self.audio_combo.addItem(label)
+        self._t_items(self.audio_combo, AUDIO_MODE_ITEMS)
         self.audio_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.audio_combo.setMinimumContentsLength(12)
-        self.audio_combo.setToolTip(
-            "Resample keeps voices natural at any speed (atempo).\n"
-            "Shift pitch gives the classic sped-up chipmunk effect.")
+        self._t(self.audio_combo, "tip.audio", "setToolTip")
         body.addWidget(self.audio_combo)
 
         self.speed_note = QLabel("")
@@ -354,10 +528,13 @@ class MainWindow(QMainWindow):
         return card
 
     def _card_quality(self) -> CollapsibleBox:
-        card = CollapsibleBox("Compression & Quality")
+        card = CollapsibleBox("")
+        self._t(card, "card.quality", "set_title")
         tabs = QTabWidget()
-        tabs.addTab(self._tab_video_quality(), "Video")
-        tabs.addTab(self._tab_image_batch(), "Images")
+        tabs.addTab(self._tab_video_quality(), "")
+        tabs.addTab(self._tab_image_batch(), "")
+        self._t_tab(tabs, 0, "tab.video")
+        self._t_tab(tabs, 1, "tab.images")
         card.addWidget(tabs)
         return card
 
@@ -371,48 +548,92 @@ class MainWindow(QMainWindow):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
 
-        resolution_label = QLabel("Resolution")
+        # Items are filled by _populate_codecs() once the whole sidebar exists:
+        # applying a codec also touches the Export Mode card, built later.
+        codec_label = QLabel()
+        codec_label.setObjectName("Hint")
+        self._t(codec_label, "label.codec")
+        self.codec_combo = QComboBox()
+        self.codec_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.codec_combo.setMinimumContentsLength(12)
+        self.codec_combo.view().setMinimumWidth(320)   # full names in the popup
+        self._t(self.codec_combo, "tip.codec", "setToolTip")
+        self.codec_combo.currentIndexChanged.connect(self._on_codec_changed)
+
+        self.codec_note = QLabel("")
+        self.codec_note.setObjectName("Hint")
+        self.codec_note.setWordWrap(True)
+
+        resolution_label = QLabel()
         resolution_label.setObjectName("Hint")
+        self._t(resolution_label, "label.resolution")
         self.resolution_combo = QComboBox()
-        for label, _height in RESOLUTION_PRESETS:
-            self.resolution_combo.addItem(label)
+        # Only "Original" is a word; "1080p" and friends stay as they are.
+        self._t_items(self.resolution_combo,
+                      [("res.original" if label == "Original" else "", height)
+                       for label, height in RESOLUTION_PRESETS])
+        self._label_untranslated_resolutions()
         self.resolution_combo.currentIndexChanged.connect(self._update_estimates)
 
-        balance_label = QLabel("Balance")
+        balance_label = QLabel()
         balance_label.setObjectName("Hint")
+        self._t(balance_label, "label.balance")
         self.quality_combo = QComboBox()
-        self.quality_combo.addItems(list(QUALITY_PRESETS.keys()))
-        self.quality_combo.setCurrentText("Balanced")
-        self.quality_combo.currentTextChanged.connect(self._on_quality_preset)
+        self._t_items(self.quality_combo, QUALITY_PRESET_ITEMS)
+        # Selected (and connected) at the end of this method: selecting a preset
+        # touches quality_note, which does not exist yet.
 
-        preset_label = QLabel("Encoder")
-        preset_label.setObjectName("Hint")
-        self.x264_combo = QComboBox()
-        self.x264_combo.addItems(X264_PRESETS)
-        self.x264_combo.setCurrentText("medium")
-        self.x264_combo.currentTextChanged.connect(
-            lambda _: self.quality_combo.setCurrentText("Custom"))
+        speed_label = QLabel()
+        speed_label.setObjectName("Hint")
+        self._t(speed_label, "label.encoder")
+        # Holds the selected encoder's *own* speed values - x264 preset names,
+        # SVT-AV1 numbers or libvpx/libaom cpu-used - filled per codec.
+        self.speed_combo = QComboBox()
+        self.speed_combo.currentIndexChanged.connect(self._on_encoder_speed_changed)
 
-        grid.addWidget(resolution_label, 0, 0)
-        grid.addWidget(self.resolution_combo, 0, 1)
-        grid.addWidget(balance_label, 1, 0)
-        grid.addWidget(self.quality_combo, 1, 1)
-        grid.addWidget(preset_label, 2, 0)
-        grid.addWidget(self.x264_combo, 2, 1)
+        grid.addWidget(codec_label, 0, 0)
+        grid.addWidget(self.codec_combo, 0, 1)
+        grid.addWidget(self.codec_note, 1, 0, 1, 2)
+        grid.addWidget(resolution_label, 2, 0)
+        grid.addWidget(self.resolution_combo, 2, 1)
+        grid.addWidget(balance_label, 3, 0)
+        grid.addWidget(self.quality_combo, 3, 1)
+        grid.addWidget(speed_label, 4, 0)
+        grid.addWidget(self.speed_combo, 4, 1)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
 
-        self.crf_slider = SliderRow("CRF quality  (lower = better)", 18, 32, 23)
+        # Range and caption follow the codec: CRF for most, q:v for mpeg4.
+        self.crf_slider = SliderRow("", 18, 32, 23)
         self.crf_slider.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.crf_slider.valueChanged.connect(self._on_crf_changed)
         layout.addWidget(self.crf_slider)
 
-        self.quality_note = QLabel(QUALITY_PRESETS["Balanced"][2])
+        self.quality_note = QLabel("")
         self.quality_note.setObjectName("Hint")
         self.quality_note.setWordWrap(True)
         layout.addWidget(self.quality_note)
         layout.addStretch(1)
+
+        # Now that quality_note exists, pick the default preset, then start
+        # listening. Connecting first would fire _on_quality_preset during
+        # construction, before the rest of the sidebar is built.
+        self._select_quality("Balanced")
+        self.quality_combo.currentIndexChanged.connect(self._on_quality_preset)
         return page
+
+    def _label_untranslated_resolutions(self) -> None:
+        """``_t_items`` renders keyless entries as their data (an int) - fix those.
+
+        "1080p" is not a word to translate, but it is also not its own height,
+        so the display text is set from the preset table instead.
+        """
+        blocked = self.resolution_combo.blockSignals(True)
+        for index, (label, _height) in enumerate(RESOLUTION_PRESETS):
+            if label != "Original":
+                self.resolution_combo.setItemText(index, label)
+        self.resolution_combo.blockSignals(blocked)
 
     def _tab_image_batch(self) -> QWidget:
         page = QWidget()
@@ -424,21 +645,24 @@ class MainWindow(QMainWindow):
         self.image_list.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection)
         self.image_list.setMinimumHeight(96)
-        self.image_list.setToolTip("Drop PNG / JPG / WebP files anywhere in the window")
+        self._t(self.image_list, "tip.image_list", "setToolTip")
         layout.addWidget(self.image_list)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
-        add = QPushButton("Add Images")
+        add = QPushButton()
+        self._t(add, "btn.add_images")
         add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         add.clicked.connect(self.add_images_dialog)
-        remove = QPushButton("Remove")
+        remove = QPushButton()
+        self._t(remove, "btn.remove")
         remove.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         remove.clicked.connect(self.remove_selected_images)
-        clear = QPushButton("Clear")
+        clear = QPushButton()
+        self._t(clear, "btn.clear")
         clear.setObjectName("Danger")
         clear.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        clear.clicked.connect(self.image_list.clear)
+        clear.clicked.connect(self._clear_image_list)
         buttons.addWidget(add)
         buttons.addWidget(remove)
         buttons.addWidget(clear)
@@ -447,19 +671,21 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
-        format_label = QLabel("Convert to")
+        format_label = QLabel()
         format_label.setObjectName("Hint")
+        self._t(format_label, "label.convert_to")
         self.image_format = QComboBox()
-        self.image_format.addItems(["Keep original", "WebP", "JPEG", "PNG"])
-        self.image_format.setCurrentText("WebP")
+        self._t_items(self.image_format, IMAGE_FORMAT_ITEMS)
+        self.image_format.setCurrentIndex(1)       # WebP
 
-        width_label = QLabel("Max width")
+        width_label = QLabel()
         width_label.setObjectName("Hint")
+        self._t(width_label, "label.max_width")
         self.image_width = QSpinBox()
         self.image_width.setRange(0, 16000)
         self.image_width.setSingleStep(100)
         self.image_width.setValue(0)
-        self.image_width.setSpecialValueText("Original")
+        self._t(self.image_width, "spin.original", "setSpecialValueText")
         self.image_width.setSuffix(" px")
 
         grid.addWidget(format_label, 0, 0)
@@ -469,21 +695,24 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
 
-        self.image_quality = SliderRow("Target quality", 1, 100, 80, "%")
+        self.image_quality = SliderRow("", 1, 100, 80, "%")
+        self._t(self.image_quality.caption, "slider.image_quality")
         self.image_quality.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         layout.addWidget(self.image_quality)
 
-        self.image_strip = QCheckBox("Strip metadata (EXIF, ICC)")
+        self.image_strip = QCheckBox()
+        self._t(self.image_strip, "check.strip_metadata")
         self.image_strip.setChecked(True)
         layout.addWidget(self.image_strip)
 
-        note = QLabel("PNG is lossless, so quality drives palette quantisation there; "
-                      "JPEG and WebP use it as the encoder quality.")
+        note = QLabel()
         note.setObjectName("Hint")
         note.setWordWrap(True)
+        self._t(note, "note.image_quality")
         layout.addWidget(note)
 
-        self.btn_compress_images = QPushButton("Compress Images")
+        self.btn_compress_images = QPushButton()
+        self._t(self.btn_compress_images, "btn.compress_images")
         self.btn_compress_images.setObjectName("Primary")
         self.btn_compress_images.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_compress_images.clicked.connect(self.start_image_batch)
@@ -491,27 +720,37 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _clear_image_list(self) -> None:
+        self.image_list.clear()
+        self._refresh_controls()
+
     def _card_export_mode(self) -> CollapsibleBox:
-        card = CollapsibleBox("Export Mode")
+        card = CollapsibleBox("")
+        self._t(card, "card.export_mode", "set_title")
         body = card.body()
 
-        self.radio_separate = QRadioButton("Separate file per segment")
+        self.radio_separate = QRadioButton()
+        self._t(self.radio_separate, "radio.separate")
+        self._t(self.radio_separate, "tip.separate", "setToolTip")
         self.radio_separate.setChecked(True)
-        self.radio_separate.setToolTip("clip_01.mp4, clip_02.mp4, ...")
-        self.radio_merged = QRadioButton("Stitch segments into one file")
-        self.radio_merged.setToolTip(
-            "Each segment is encoded, then concatenated losslessly.")
+        self.radio_merged = QRadioButton()
+        self._t(self.radio_merged, "radio.merged")
+        self._t(self.radio_merged, "tip.merged", "setToolTip")
         for radio in (self.radio_separate, self.radio_merged):
             radio.toggled.connect(self._update_estimates)
             body.addWidget(radio)
 
         body.addWidget(separator())
         container_row = QHBoxLayout()
-        container_label = QLabel("Container")
+        container_label = QLabel()
         container_label.setObjectName("Hint")
+        self._t(container_label, "label.container")
+        # Filled per codec by _rebuild_containers(): H.264 cannot go in WebM,
+        # and VP9 is most at home there.
         self.container_combo = QComboBox()
-        self.container_combo.addItems([".mp4", ".mkv", ".mov"])
         self.container_combo.setFixedWidth(110)
+        self._container_chosen_by_user = False
+        self.container_combo.currentIndexChanged.connect(self._on_container_changed)
         container_row.addWidget(container_label)
         container_row.addStretch(1)
         container_row.addWidget(self.container_combo)
@@ -524,31 +763,35 @@ class MainWindow(QMainWindow):
         return card
 
     def _card_output(self) -> CollapsibleBox:
-        card = CollapsibleBox("Output")
+        card = CollapsibleBox("")
+        self._t(card, "card.output", "set_title")
         body = card.body()
 
-        body.addWidget(section_label("Destination folder"))
+        body.addWidget(self._t_section("section.destination"))
         row = QHBoxLayout()
         row.setSpacing(6)
         self.output_field = QLineEdit()
         self.output_field.setObjectName("PathField")
         self.output_field.setReadOnly(True)
-        self.output_field.setPlaceholderText("Choose an output folder...")
-        browse = QPushButton("Browse")
-        browse.setFixedWidth(84)
+        self._t(self.output_field, "placeholder.output", "setPlaceholderText")
+        browse = QPushButton()
+        self._t(browse, "btn.browse")
+        browse.setFixedWidth(96)
         browse.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         browse.clicked.connect(self.choose_output_dir)
         row.addWidget(self.output_field, 1)
         row.addWidget(browse)
         body.addLayout(row)
 
-        self.btn_export = QPushButton("Export Video")
+        self.btn_export = QPushButton()
+        self._t(self.btn_export, "btn.export")
         self.btn_export.setObjectName("Primary")
         self.btn_export.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_export.clicked.connect(self.start_export)
         body.addWidget(self.btn_export)
 
-        self.btn_reveal = QPushButton("Open Output Folder")
+        self.btn_reveal = QPushButton()
+        self._t(self.btn_reveal, "btn.reveal")
         self.btn_reveal.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_reveal.clicked.connect(self.reveal_output_dir)
         body.addWidget(self.btn_reveal)
@@ -564,10 +807,11 @@ class MainWindow(QMainWindow):
         layout.setSpacing(7)
 
         header = QHBoxLayout()
-        header.addWidget(section_label("Process Log"))
+        header.addWidget(self._t_section("section.log"))
         header.addStretch(1)
-        clear = QPushButton("Clear")
-        clear.setFixedWidth(70)
+        clear = QPushButton()
+        self._t(clear, "btn.clear_log")
+        clear.setFixedWidth(80)
         clear.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         clear.clicked.connect(lambda: self.console.clear())
         header.addWidget(clear)
@@ -584,7 +828,7 @@ class MainWindow(QMainWindow):
 
     def _build_statusbar(self) -> None:
         bar = self.statusBar()
-        self.status_label = QLabel("Ready")
+        self.status_label = QLabel(tr("status.ready"))
         self.status_label.setObjectName("Hint")
 
         self.progress = QProgressBar()
@@ -593,9 +837,10 @@ class MainWindow(QMainWindow):
         self.progress.setFixedWidth(260)
         self.progress.setFormat("%p%")
 
-        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel = QPushButton()
+        self._t(self.btn_cancel, "btn.cancel")
         self.btn_cancel.setObjectName("Danger")
-        self.btn_cancel.setFixedWidth(84)
+        self.btn_cancel.setFixedWidth(96)
         self.btn_cancel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel_job)
@@ -605,39 +850,64 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self.btn_cancel)
 
     def _build_menu(self) -> None:
-        file_menu = self.menuBar().addMenu("&File")
+        file_menu = self.menuBar().addMenu("")
+        self._t(file_menu, "menu.file", "setTitle")
 
-        open_action = QAction("&Open Video...", self)
+        open_action = QAction(self)
+        self._t(open_action, "menu.open_video")
         open_action.setShortcut(QKeySequence.StandardKey.Open)
         open_action.triggered.connect(self.open_video_dialog)
         file_menu.addAction(open_action)
 
-        images_action = QAction("Add &Images...", self)
+        images_action = QAction(self)
+        self._t(images_action, "menu.add_images")
         images_action.triggered.connect(self.add_images_dialog)
         file_menu.addAction(images_action)
 
         file_menu.addSeparator()
 
-        output_action = QAction("Set Output &Folder...", self)
+        output_action = QAction(self)
+        self._t(output_action, "menu.set_output")
         output_action.triggered.connect(self.choose_output_dir)
         file_menu.addAction(output_action)
 
-        export_action = QAction("&Export", self)
+        export_action = QAction(self)
+        self._t(export_action, "menu.export")
         export_action.setShortcut(QKeySequence("Ctrl+E"))
         export_action.triggered.connect(self.start_export)
         file_menu.addAction(export_action)
 
         file_menu.addSeparator()
-        quit_action = QAction("&Quit", self)
+        quit_action = QAction(self)
+        self._t(quit_action, "menu.quit")
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
 
-        help_menu = self.menuBar().addMenu("&Help")
-        shortcuts_action = QAction("Keyboard &Shortcuts", self)
+        # -- Language ------------------------------------------------------ #
+        language_menu = self.menuBar().addMenu("")
+        self._t(language_menu, "menu.language", "setTitle")
+        self._language_group = QActionGroup(self)
+        self._language_group.setExclusive(True)
+        self._language_actions = {}
+        active = current_language()
+        for code, endonym in LANGUAGES:
+            action = QAction(endonym, self)      # endonyms are never translated
+            action.setCheckable(True)
+            action.setChecked(code == active)
+            action.triggered.connect(lambda _=False, c=code: self._set_language(c))
+            self._language_group.addAction(action)
+            language_menu.addAction(action)
+            self._language_actions[code] = action
+
+        help_menu = self.menuBar().addMenu("")
+        self._t(help_menu, "menu.help", "setTitle")
+        shortcuts_action = QAction(self)
+        self._t(shortcuts_action, "menu.shortcuts")
         shortcuts_action.triggered.connect(self._show_shortcuts)
         help_menu.addAction(shortcuts_action)
-        about_action = QAction(f"&About {APP_NAME}", self)
+        about_action = QAction(self)
+        self._t(about_action, "menu.about")
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
 
@@ -670,27 +940,24 @@ class MainWindow(QMainWindow):
     # ================================================================== #
 
     def _startup_checks(self) -> None:
-        self.log(f"{APP_NAME} ready.")
+        self.log(tr("log.ready"))
         if self.ffmpeg_path:
-            self.ffmpeg_badge.setText(f"FFmpeg  {ffmpeg_version(self.ffmpeg_path)}")
-            self.ffmpeg_badge.setStyleSheet(f"color: {COLORS['success']};")
-            self.log(f"Using {self.ffmpeg_path}")
-            self.video_encoder = pick_video_encoder(self.ffmpeg_path)
-            if self.video_encoder != "libx264":
-                self.log(f"! This FFmpeg build has no libx264; falling back to "
-                         f"'{self.video_encoder}'.")
-                self.log("  CRF is mapped onto -q:v and the encoder preset is ignored.")
-                self.quality_note.setText(
-                    f"This FFmpeg build has no libx264 - encoding with "
-                    f"{self.video_encoder} and mapping CRF onto -q:v. Install a "
-                    f"full FFmpeg build for better compression.")
-                self.x264_combo.setEnabled(False)
+            self.log(tr("log.using", path=self.ffmpeg_path))
+            # An empty set means the probe failed - treat that as "unknown"
+            # rather than greying out every encoder.
+            available = available_encoders(self.ffmpeg_path) or None
+            self._populate_codecs(available)
+            if available is not None:
+                usable = [p.encoder for p in ENCODER_PROFILES if p.encoder in available]
+                self.log(tr("log.encoders_available", names=", ".join(usable) or "-"))
+            if available is not None and "libx264" not in available:
+                self.log(tr("log.encoder_fallback", encoder=self.video_encoder))
             else:
-                self.log(f"Video encoder: {self.video_encoder}")
+                self.log(tr("log.encoder", name=self.video_encoder))
         else:
-            self.ffmpeg_badge.setText("FFmpeg  not found")
-            self.ffmpeg_badge.setStyleSheet(f"color: {COLORS['danger']};")
-            self.log("! FFmpeg was not found - exporting is disabled.")
+            self.log(tr("log.ffmpeg_missing"))
+        self._refresh_dynamic_text()
+        if not self.ffmpeg_path:
             self._warn_missing_ffmpeg()
         self._refresh_controls()
 
@@ -698,12 +965,9 @@ class MainWindow(QMainWindow):
         error = FFmpegNotFoundError("ffmpeg")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("FFmpeg not found")
-        box.setText("SwiftCut needs FFmpeg to export video.")
-        box.setInformativeText(
-            f"{error.hint}\n\n"
-            "You can still open clips, step through frames and save snapshots "
-            "without it.")
+        box.setWindowTitle(tr("dlg.ffmpeg_missing_title"))
+        box.setText(tr("dlg.ffmpeg_missing_text"))
+        box.setInformativeText(tr("dlg.ffmpeg_missing_info", hint=error.hint))
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
 
@@ -714,31 +978,32 @@ class MainWindow(QMainWindow):
     def open_video_dialog(self) -> None:
         patterns = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open video", str(self.output_dir or Path.home()),
-            f"Video files ({patterns});;All files (*.*)")
+            self, tr("dlg.open_video"), str(self.output_dir or Path.home()),
+            f"{tr('dlg.video_filter', patterns=patterns)};;{tr('dlg.all_files')}")
         if path:
             self.open_video(Path(path))
 
     def open_video(self, path: Path) -> None:
         """Load *path* into the preview and reset the timeline."""
         if not path.exists():
-            self._error("File not found", f"{path} does not exist.")
+            self._error(tr("dlg.file_missing_title"),
+                        tr("dlg.file_missing_text", path=path))
             return
         if self._job_running():
-            self._error("Busy", "Wait for the current job to finish first.")
+            self._error(tr("dlg.busy_title"), tr("dlg.busy_text"))
             return
 
         self._stop_decoder()
         self.current_image = None
         self.canvas.clear()
-        self.canvas.set_placeholder("Loading...", path.name)
+        self.canvas.set_placeholder(tr("canvas.loading"), path.name)
 
         info: Optional[MediaInfo] = None
         if self.ffprobe_path:
             try:
                 info = probe_media(path, self.ffprobe_path)
             except Exception as exc:
-                self.log(f"! ffprobe: {exc}")
+                self.log(tr("log.probe_failed", error=exc))
 
         self.media = info or MediaInfo(path=path)
         self.file_label.setText(path.name)
@@ -754,7 +1019,7 @@ class MainWindow(QMainWindow):
         self.decoder.error.connect(self._on_decoder_error)
         self.decoder.start()
 
-        self.log(f"Opened {path}")
+        self.log(tr("log.opened", path=path))
         if info:
             self.log(f"  {info.summary()}  ({format_size(info.size_bytes)})")
 
@@ -764,7 +1029,7 @@ class MainWindow(QMainWindow):
         if videos:
             self.open_video(videos[0])
             if len(videos) > 1:
-                self.log(f"! Only the first of {len(videos)} videos was opened.")
+                self.log(tr("log.only_first_video", count=len(videos)))
         if images:
             self.add_images(images)
 
@@ -806,9 +1071,9 @@ class MainWindow(QMainWindow):
                 self.media.size_bytes = self.media.path.stat().st_size
 
         self.timeline.set_media(duration, fps)
-        self.media_label.setText(
-            f"{width}x{height}  -  {fps:.3f} fps  -  {frame_count} frames  -  "
-            f"{format_timecode(duration, True)}")
+        self.media_label.setText(tr(
+            "label.media_info", width=width, height=height, fps=f"{fps:.3f}",
+            frames=frame_count, duration=format_timecode(duration, True)))
         self.frame_index = 0
         self._refresh_controls()
         self._update_timecode()
@@ -829,9 +1094,9 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(str)
     def _on_decoder_error(self, message: str) -> None:
-        self.log(f"! Decoder: {message}")
-        self.canvas.set_placeholder("Could not open this file", message)
-        self._error("Playback error", message)
+        self.log(tr("log.decoder_error", error=message))
+        self.canvas.set_placeholder(tr("canvas.open_failed"), message)
+        self._error(tr("dlg.playback_error_title"), message)
 
     # ================================================================== #
     # Transport
@@ -877,7 +1142,8 @@ class MainWindow(QMainWindow):
         total = self.frame_count / self.fps if self.fps else 0.0
         self.timecode.setText(
             f"{format_timecode(current, True)} / {format_timecode(total, True)}")
-        self.frame_label.setText(f"frame {self.frame_index} / {max(0, self.frame_count - 1)}")
+        self.frame_label.setText(tr("label.frame_counter", index=self.frame_index,
+                                    total=max(0, self.frame_count - 1)))
 
     # ================================================================== #
     # Snapshots
@@ -885,7 +1151,7 @@ class MainWindow(QMainWindow):
 
     def save_current_frame(self) -> None:
         if self.current_image is None or self.media is None:
-            self._error("No frame", "Open a video and pause on a frame first.")
+            self._error(tr("dlg.no_frame_title"), tr("dlg.no_frame_text"))
             return
 
         folder = self._ensure_output_dir()
@@ -907,11 +1173,12 @@ class MainWindow(QMainWindow):
                                      -1 if use_png else 95)
         if ok:
             size = target.stat().st_size
-            self.log(f"Saved frame {self.frame_index} -> {target.name} "
-                     f"({format_size(size)})")
-            self.status_label.setText(f"Saved {target.name}")
+            self.log(tr("log.saved_frame", index=self.frame_index, name=target.name,
+                        size=format_size(size)))
+            self.status_label.setText(tr("status.saved", name=target.name))
         else:
-            self._error("Snapshot failed", f"Could not write {target}")
+            self._error(tr("dlg.snapshot_failed_title"),
+                        tr("dlg.snapshot_failed_text", path=target))
 
     # ================================================================== #
     # Segments
@@ -922,17 +1189,17 @@ class MainWindow(QMainWindow):
             return
         index = self.timeline.add_segment()
         if index >= 0:
-            self.log(f"Added segment #{index + 1}")
+            self.log(tr("log.added_segment", index=index + 1))
 
     def delete_segment(self) -> None:
         if self.timeline.remove_selected():
-            self.log("Deleted segment")
+            self.log(tr("log.deleted_segment"))
 
     def clear_segments(self) -> None:
         if not self.timeline.segments():
             return
         self.timeline.clear_segments()
-        self.log("Cleared all segments")
+        self.log(tr("log.cleared_segments"))
 
     def set_segment_edge(self, edge: str) -> None:
         """Snap the selected segment's in or out point to the playhead."""
@@ -1005,13 +1272,11 @@ class MainWindow(QMainWindow):
         """Label the transport button with the rate it will actually play at."""
         speed = self.current_speed()
         if self.is_playing:
-            self.btn_play.setText("Pause")
+            self.btn_play.setText(tr("btn.pause"))
         else:
-            self.btn_play.setText("Play" if abs(speed - 1.0) < 1e-6
-                                  else f"Play {speed:g}x")
-        self.btn_play.setToolTip(
-            f"Play / Pause (Space) - previews at the Speed Multiplier rate "
-            f"({speed:g}x)")
+            self.btn_play.setText(tr("btn.play") if abs(speed - 1.0) < 1e-6
+                                  else tr("btn.play_rate", speed=f"{speed:g}"))
+        self.btn_play.setToolTip(tr("tip.play", speed=f"{speed:g}"))
 
     def _sync_speed_presets(self, speed: float) -> None:
         self.speed_group.setExclusive(False)
@@ -1019,39 +1284,214 @@ class MainWindow(QMainWindow):
             button.setChecked(abs(value - speed) < 1e-6)
         self.speed_group.setExclusive(True)
 
-    def _on_quality_preset(self, name: str) -> None:
-        crf, preset, note = QUALITY_PRESETS.get(name, QUALITY_PRESETS["Balanced"])
-        self.quality_note.setText(note)
-        if name == "Custom":
+    def _current_quality_key(self) -> str:
+        data = self.quality_combo.currentData()
+        return str(data) if data else "Balanced"
+
+    def _select_quality(self, key: str, apply: bool = False) -> None:
+        """Select a quality preset by its stable key, whatever the language.
+
+        By default this only moves the combo - used when an edit to CRF or the
+        encoder preset flips the balance to "Custom", where re-applying the
+        preset would immediately undo what the user just changed. Pass
+        ``apply=True`` to also push the preset's CRF and encoder values.
+        """
+        index = self.quality_combo.findData(key)
+        if index < 0:
             return
-        self.crf_slider.slider.blockSignals(True)
-        self.crf_slider.setValue(max(18, min(32, crf)))
-        self.crf_slider.slider.blockSignals(False)
-        self.x264_combo.blockSignals(True)
-        self.x264_combo.setCurrentText(preset)
-        self.x264_combo.blockSignals(False)
+        if index != self.quality_combo.currentIndex():
+            blocked = self.quality_combo.blockSignals(True)
+            self.quality_combo.setCurrentIndex(index)
+            self.quality_combo.blockSignals(blocked)
+        if apply:
+            self._on_quality_preset(index)
+        else:
+            self._refresh_quality_note()
+
+    def _on_quality_preset(self, _index: int) -> None:
+        """Apply a balance preset using the *current encoder's* own values."""
+        key = self._current_quality_key()
+        self._refresh_quality_note()
+        if key == "Custom":
+            return
+        profile = self._current_profile()
+        blocked = self.crf_slider.slider.blockSignals(True)
+        self.crf_slider.setValue(profile.quality_presets[key])
+        self.crf_slider.slider.blockSignals(blocked)
+        if profile.has_speed:
+            index = self.speed_combo.findData(profile.speed_presets[key])
+            if index >= 0:
+                blocked = self.speed_combo.blockSignals(True)
+                self.speed_combo.setCurrentIndex(index)
+                self.speed_combo.blockSignals(blocked)
         self._update_estimates()
 
     def _on_crf_changed(self, _value: int) -> None:
-        if self.quality_combo.currentText() != "Custom":
-            self.quality_combo.blockSignals(True)
-            self.quality_combo.setCurrentText("Custom")
-            self.quality_combo.blockSignals(False)
-            self.quality_note.setText(QUALITY_PRESETS["Custom"][2])
+        if self._current_quality_key() != "Custom":
+            self._select_quality("Custom")
         self._update_estimates()
+
+    def _on_encoder_speed_changed(self, _index: int) -> None:
+        # Only user edits reach here: programmatic changes block signals.
+        self._select_quality("Custom")
+
+    # -- codec picker ------------------------------------------------------ #
+
+    @property
+    def video_encoder(self) -> str:
+        """FFmpeg name of the selected video encoder, e.g. ``libx264``."""
+        return self._current_profile().encoder
+
+    def _current_profile(self) -> EncoderProfile:
+        encoder = self.codec_combo.currentData() if hasattr(self, "codec_combo") else None
+        return (encoder_profile(str(encoder)) if encoder else None) or ENCODER_PROFILES[0]
+
+    def _codec_label(self, profile: EncoderProfile) -> str:
+        label = f"{profile.codec}  \u00b7  {profile.encoder}"
+        if (self._available_encoders is not None
+                and profile.encoder not in self._available_encoders):
+            label += "  (" + tr("codec.unavailable") + ")"
+        return label
+
+    def _populate_codecs(self, available: Optional[set]) -> None:
+        """(Re)fill the codec picker, greying out encoders this build lacks."""
+        self._available_encoders = available
+        previous = self.codec_combo.currentData()
+        blocked = self.codec_combo.blockSignals(True)
+        self.codec_combo.clear()
+        model = self.codec_combo.model()
+        for row, profile in enumerate(ENCODER_PROFILES):
+            self.codec_combo.addItem(self._codec_label(profile), profile.encoder)
+            if available is not None and profile.encoder not in available:
+                model.item(row).setEnabled(False)
+
+        if previous and (available is None or previous in available):
+            choice = previous
+        elif available is None:
+            choice = ENCODER_PROFILES[0].encoder
+        else:
+            choice = pick_video_encoder(self.ffmpeg_path)
+        self.codec_combo.setCurrentIndex(max(0, self.codec_combo.findData(choice)))
+        self.codec_combo.blockSignals(blocked)
+        self._apply_codec_profile()
+
+    def _on_codec_changed(self, _index: int) -> None:
+        self._apply_codec_profile()
+
+    def _apply_codec_profile(self) -> None:
+        """Re-point every codec-dependent control at the selected encoder."""
+        profile = self._current_profile()
+        self._rebuild_speed_items(profile)
+
+        blocked = self.crf_slider.slider.blockSignals(True)
+        self.crf_slider.setRange(*profile.quality_range)
+        self.crf_slider.slider.blockSignals(blocked)
+        self._refresh_quality_caption()
+
+        self._rebuild_containers(profile)
+
+        # Re-apply the balance preset in this encoder's units. A Custom value
+        # does not carry over: CRF 23 means something different to x264 and
+        # to VP9, so it restarts from Balanced instead of silently changing.
+        key = self._current_quality_key()
+        self._select_quality("Balanced" if key == "Custom" else key, apply=True)
+        self._refresh_codec_note()
+
+    def _speed_label(self, profile: EncoderProfile, index: int, value: str) -> str:
+        if profile.speed_flag == "-cpu-used":
+            text = "cpu-used " + value
+        elif value.isdigit():
+            text = "preset " + value
+        else:
+            text = value
+        last = len(profile.speed_options) - 1
+        if index == 0:
+            text += "  \u00b7  " + tr("speed.fastest")
+        elif index == last:
+            text += "  \u00b7  " + tr("speed.slowest")
+        elif value == profile.default_speed:
+            text += "  \u00b7  " + tr("speed.balanced")
+        return text
+
+    def _rebuild_speed_items(self, profile: EncoderProfile) -> None:
+        """Offer exactly the speed values this encoder understands."""
+        previous = self.speed_combo.currentData()
+        blocked = self.speed_combo.blockSignals(True)
+        self.speed_combo.clear()
+        if profile.has_speed:
+            for index, value in enumerate(profile.speed_options):
+                self.speed_combo.addItem(self._speed_label(profile, index, value), value)
+            keep = previous if previous in profile.speed_options else profile.default_speed
+            self.speed_combo.setCurrentIndex(max(0, self.speed_combo.findData(keep)))
+            self.speed_combo.setEnabled(True)
+            self.speed_combo.setToolTip(tr("tip.encoder_speed"))
+        else:
+            self.speed_combo.addItem("\u2014", "")
+            self.speed_combo.setEnabled(False)
+            self.speed_combo.setToolTip(tr("tip.speed_na"))
+        self.speed_combo.blockSignals(blocked)
+
+    def _rebuild_containers(self, profile: EncoderProfile) -> None:
+        """Offer only containers this codec can go in.
+
+        Switching codec moves to that codec's natural container (WebM for VP9)
+        unless the user picked one themselves and it is still valid.
+        """
+        current = self.container_combo.currentText()
+        if self._container_chosen_by_user and current in profile.containers:
+            target = current
+        else:
+            target = profile.containers[0]
+        blocked = self.container_combo.blockSignals(True)
+        self.container_combo.clear()
+        self.container_combo.addItems(list(profile.containers))
+        self.container_combo.setCurrentText(target)
+        self.container_combo.blockSignals(blocked)
+
+    def _on_container_changed(self, _index: int) -> None:
+        # Only user edits reach here: programmatic changes block signals.
+        self._container_chosen_by_user = True
+        self._refresh_codec_note()
+
+    def _refresh_quality_caption(self) -> None:
+        key = ("slider.qscale" if self._current_profile().quality_flag == "-q:v"
+               else "slider.crf")
+        self.crf_slider.caption.setText(tr(key))
+
+    def _refresh_codec_note(self) -> None:
+        profile = self._current_profile()
+        text = tr(CODEC_NOTE_KEYS.get(profile.encoder, "codec.h264.note"))
+        if self.container_combo.currentText() == ".webm":
+            text += " " + tr("note.webm_audio")
+        self.codec_note.setText(text)
+
+    def _refresh_codec_text(self) -> None:
+        """Re-label the codec-dependent controls after a language switch."""
+        blocked = self.codec_combo.blockSignals(True)
+        for row, profile in enumerate(ENCODER_PROFILES):
+            if row < self.codec_combo.count():
+                self.codec_combo.setItemText(row, self._codec_label(profile))
+        self.codec_combo.blockSignals(blocked)
+        self._rebuild_speed_items(self._current_profile())   # keeps the selection
+        self._refresh_quality_caption()
+        self._refresh_codec_note()
 
     def current_settings(self) -> ExportSettings:
         """Read the sidebar into an :class:`ExportSettings`."""
-        height = RESOLUTION_PRESETS[self.resolution_combo.currentIndex()][1]
-        audio_mode = AUDIO_MODE_LABELS[self.audio_combo.currentIndex()][1]
+        height = self.resolution_combo.currentData()
+        audio_mode = self.audio_combo.currentData()
+        profile = self._current_profile()
+        container = self.container_combo.currentText() or profile.containers[0]
+        speed = self.speed_combo.currentData() if profile.has_speed else ""
         return ExportSettings(
             speed=float(self.speed_spin.value()),
             audio_mode=audio_mode if audio_mode in AUDIO_MODES else "resample",
-            scale_height=int(height),
+            scale_height=int(height or 0),
             crf=self.crf_slider.value(),
-            preset=self.x264_combo.currentText(),
-            video_codec=self.video_encoder,
-            container=self.container_combo.currentText(),
+            preset=str(speed or profile.default_speed),
+            video_codec=profile.encoder,
+            audio_codec=audio_codec_for(container, self.ffmpeg_path),
+            container=container,
         )
 
     def _update_estimates(self) -> None:
@@ -1062,30 +1502,26 @@ class MainWindow(QMainWindow):
         output = source / speed if speed else source
 
         if segments:
-            self.segment_summary.setText(
-                f"{len(segments)} segment(s)  -  {format_timecode(source, True)} selected")
+            self.segment_summary.setText(tr(
+                "seg.summary_n", count=len(segments),
+                duration=format_timecode(source, True)))
         else:
-            self.segment_summary.setText(
-                "no segments - the whole clip will be exported")
+            self.segment_summary.setText(tr("seg.summary_none"))
 
         if self.timeline.duration > 0:
-            self.speed_note.setText(
-                f"Preview and export both run at {speed:g}x - "
-                f"output duration {format_timecode(output, True)}.")
+            self.speed_note.setText(tr("note.speed", speed=f"{speed:g}",
+                                       duration=format_timecode(output, True)))
         else:
-            self.speed_note.setText(
-                "Drives both the preview and the export. Open a clip to see the "
-                "resulting duration.")
+            self.speed_note.setText(tr("note.speed_idle"))
 
         if not segments:
-            self.export_note.setText("One file covering the whole clip.")
+            self.export_note.setText(tr("note.export_whole"))
         elif self.radio_merged.isChecked():
-            self.export_note.setText(
-                f"1 file, {len(segments)} segment(s) stitched together "
-                f"({format_timecode(output, True)}).")
+            self.export_note.setText(tr("note.export_merged", count=len(segments),
+                                        duration=format_timecode(output, True)))
         else:
-            self.export_note.setText(
-                f"{len(segments)} file(s): clip_01 ... clip_{len(segments):02d}.")
+            self.export_note.setText(tr("note.export_separate", count=len(segments),
+                                        last=f"{len(segments):02d}"))
 
     def _refresh_controls(self) -> None:
         has_video = self.frame_count > 0 and self.decoder is not None
@@ -1105,10 +1541,8 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
 
-        if not self.ffmpeg_path:
-            self.btn_export.setToolTip("FFmpeg is required to export video.")
-        else:
-            self.btn_export.setToolTip("Encode the current selection (Ctrl+E)")
+        self.btn_export.setToolTip(tr("tip.export") if self.ffmpeg_path
+                                   else tr("tip.export_disabled"))
 
     # ================================================================== #
     # Output folder
@@ -1117,11 +1551,11 @@ class MainWindow(QMainWindow):
     def choose_output_dir(self) -> None:
         start = str(self.output_dir or (self.media.path.parent if self.media
                                         else Path.home()))
-        folder = QFileDialog.getExistingDirectory(self, "Choose output folder", start)
+        folder = QFileDialog.getExistingDirectory(self, tr("dlg.choose_output"), start)
         if folder:
             self.output_dir = Path(folder)
             self.output_field.setText(folder)
-            self.log(f"Output folder: {folder}")
+            self.log(tr("log.output_folder", path=folder))
 
     def _ensure_output_dir(self) -> Optional[Path]:
         if self.output_dir and self.output_dir.is_dir():
@@ -1129,12 +1563,12 @@ class MainWindow(QMainWindow):
         self.choose_output_dir()
         if self.output_dir and self.output_dir.is_dir():
             return self.output_dir
-        self._error("No output folder", "Choose a destination folder first.")
+        self._error(tr("dlg.no_output_title"), tr("dlg.no_output_text"))
         return None
 
     def reveal_output_dir(self) -> None:
         if not (self.output_dir and self.output_dir.is_dir()):
-            self._error("No output folder", "Choose a destination folder first.")
+            self._error(tr("dlg.no_output_title"), tr("dlg.no_output_text"))
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir)))
 
@@ -1145,8 +1579,8 @@ class MainWindow(QMainWindow):
     def add_images_dialog(self) -> None:
         patterns = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Add images", str(self.output_dir or Path.home()),
-            f"Images ({patterns});;All files (*.*)")
+            self, tr("dlg.add_images"), str(self.output_dir or Path.home()),
+            f"{tr('dlg.image_filter', patterns=patterns)};;{tr('dlg.all_files')}")
         if paths:
             self.add_images([Path(p) for p in paths])
 
@@ -1165,7 +1599,7 @@ class MainWindow(QMainWindow):
             existing.add(key)
             added += 1
         if added:
-            self.log(f"Added {added} image(s) to the batch queue")
+            self.log(tr("log.added_images", count=added))
         self._refresh_controls()
 
     def remove_selected_images(self) -> None:
@@ -1182,21 +1616,21 @@ class MainWindow(QMainWindow):
             return
         files = self._queued_images()
         if not files:
-            self._error("No images", "Add some images to the batch first.")
+            self._error(tr("dlg.no_images_title"), tr("dlg.no_images_text"))
             return
         folder = self._ensure_output_dir()
         if folder is None:
             return
 
         settings = ImageSettings(
-            output_format=self.image_format.currentText(),
+            output_format=str(self.image_format.currentData() or "Keep original"),
             quality=self.image_quality.value(),
             max_width=self.image_width.value(),
             strip_metadata=self.image_strip.isChecked(),
         )
-        self.log(f"Compressing {len(files)} image(s) -> {folder}")
+        self.log(tr("log.compressing", count=len(files), folder=folder))
         worker = ImageBatchWorker(files, folder, settings, self)
-        self._start_worker(worker, f"Compressing {len(files)} image(s)")
+        self._start_worker(worker, tr("status.compressing", count=len(files)))
 
     # ================================================================== #
     # Video export
@@ -1209,7 +1643,7 @@ class MainWindow(QMainWindow):
             self._warn_missing_ffmpeg()
             return
         if not self.media or self.frame_count <= 0:
-            self._error("Nothing to export", "Open a video first.")
+            self._error(tr("dlg.nothing_export_title"), tr("dlg.nothing_export_text"))
             return
 
         folder = self._ensure_output_dir()
@@ -1235,21 +1669,29 @@ class MainWindow(QMainWindow):
                 source_duration=duration,
             )
         except Exception as exc:
-            self._error("Could not build the export", f"{type(exc).__name__}: {exc}")
+            self._error(tr("dlg.build_failed_title"), f"{type(exc).__name__}: {exc}")
             return
 
         if not tasks:
-            self._error("Nothing to export", "No segments and no source duration.")
+            self._error(tr("dlg.nothing_export_title"), tr("dlg.nothing_export_empty"))
             return
 
-        plan = (f"{len(ranges)} segment(s), "
-                f"{'merged' if merge else 'separate files'}") if ranges else "whole clip"
-        self.log(f"Export: {plan} at {settings.speed:g}x, CRF {settings.crf}, "
-                 f"{settings.preset}"
-                 + (f", scaled to {settings.scale_height}p" if settings.scale_height else ""))
+        if ranges:
+            mode = tr("plan.merged") if merge else tr("plan.separate")
+            plan = tr("plan.segments", count=len(ranges), mode=mode)
+        else:
+            plan = tr("plan.whole_clip")
+        profile = encoder_profile(settings.video_codec)
+        message = tr("log.export", plan=plan, speed=f"{settings.speed:g}",
+                     encoder=f"{profile.codec} ({profile.encoder})" if profile
+                     else settings.video_codec,
+                     crf=settings.crf, preset=settings.preset or "-")
+        if settings.scale_height:
+            message += tr("log.export_scaled", height=settings.scale_height)
+        self.log(message)
 
         worker = FFmpegWorker(tasks, self.ffmpeg_path, self)
-        self._start_worker(worker, f"Exporting ({len(tasks)} task(s))")
+        self._start_worker(worker, tr("status.exporting", count=len(tasks)))
 
     # ================================================================== #
     # Worker lifecycle
@@ -1264,7 +1706,7 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self.progress.setValue)
         worker.status.connect(self.status_label.setText)
         worker.file_done.connect(lambda path: self.status_label.setText(
-            f"Wrote {Path(path).name}"))
+            tr("status.wrote", name=Path(path).name)))
         worker.finished_job.connect(self._on_job_finished)
         worker.finished.connect(self._refresh_controls)
 
@@ -1282,14 +1724,14 @@ class MainWindow(QMainWindow):
         else:
             self.progress.setValue(0)
             if "Cancelled" not in message:
-                self._error("Job failed", message)
+                self._error(tr("dlg.job_failed_title"), message)
         self.worker = None
         self._refresh_controls()
 
     def cancel_job(self) -> None:
         if self._job_running():
-            self.log("Cancelling...")
-            self.status_label.setText("Cancelling...")
+            self.log(tr("log.cancelling"))
+            self.status_label.setText(tr("status.cancelling"))
             self.worker.cancel()
 
     # ================================================================== #
@@ -1307,30 +1749,30 @@ class MainWindow(QMainWindow):
 
     def _show_about(self) -> None:
         QMessageBox.information(
-            self, f"About {APP_NAME}",
-            f"<b>{APP_NAME}</b><br>"
-            "A fast, native desktop workbench for trimming, speeding up and "
-            "compressing video and images.<br><br>"
-            "Built with PyQt6, OpenCV and FFmpeg.<br>"
-            f"FFmpeg: {ffmpeg_version(self.ffmpeg_path) if self.ffmpeg_path else 'not found'}"
-            f"<br>Python: {sys.version.split()[0]}")
+            self, tr("dlg.about_title"),
+            tr("dlg.about_body",
+               ffmpeg=(ffmpeg_version(self.ffmpeg_path) if self.ffmpeg_path
+                       else tr("badge.ffmpeg_missing")),
+               python=sys.version.split()[0]))
 
     def _show_shortcuts(self) -> None:
-        QMessageBox.information(
-            self, "Keyboard shortcuts",
-            "<table cellpadding=4>"
-            "<tr><td><b>Space</b></td><td>Play / Pause</td></tr>"
-            "<tr><td><b>Left / Right</b></td><td>Step one frame</td></tr>"
-            "<tr><td><b>Shift + Left/Right</b></td><td>Step 10 frames</td></tr>"
-            "<tr><td><b>Ctrl + Left/Right</b></td><td>Step one second</td></tr>"
-            "<tr><td><b>Home / End</b></td><td>First / last frame</td></tr>"
-            "<tr><td><b>S</b></td><td>Save the displayed frame</td></tr>"
-            "<tr><td><b>A</b></td><td>Add a segment at the playhead</td></tr>"
-            "<tr><td><b>I / O</b></td><td>Set the selected segment's in / out</td></tr>"
-            "<tr><td><b>Delete</b></td><td>Delete the selected segment</td></tr>"
-            "<tr><td><b>Ctrl + O</b></td><td>Open a video</td></tr>"
-            "<tr><td><b>Ctrl + E</b></td><td>Export</td></tr>"
-            "</table>")
+        rows = [
+            ("Space", tr("sc.play")),
+            ("← / →", tr("sc.step_frame")),
+            ("Shift + ← / →", tr("sc.step_10")),
+            ("Ctrl + ← / →", tr("sc.step_second")),
+            ("Home / End", tr("sc.first_last")),
+            ("S", tr("sc.save_frame")),
+            ("A", tr("sc.add_segment")),
+            ("I / O", tr("sc.set_in_out")),
+            ("Delete", tr("sc.delete")),
+            ("Ctrl + O", tr("sc.open")),
+            ("Ctrl + E", tr("sc.export")),
+        ]
+        body = "".join(f"<tr><td><b>{key}</b></td><td>{text}</td></tr>"
+                       for key, text in rows)
+        QMessageBox.information(self, tr("dlg.shortcuts_title"),
+                                f"<table cellpadding=4>{body}</table>")
 
     # ================================================================== #
     # Shutdown
@@ -1351,8 +1793,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self._job_running():
             answer = QMessageBox.question(
-                self, "Job running",
-                "An export is still running. Cancel it and quit?",
+                self, tr("dlg.job_running_title"), tr("dlg.job_running_text"),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:

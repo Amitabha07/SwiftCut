@@ -26,6 +26,7 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient,
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 from ..core.ffmpeg_engine import format_timecode
+from .i18n import tr
 from .styles import COLORS, qcolor, segment_color
 
 # Layout constants (device-independent pixels).
@@ -435,8 +436,7 @@ class TimelineWidget(QWidget):
         font = painter.font()
         font.setPointSizeF(max(8.0, font.pointSizeF()))
         painter.setFont(font)
-        painter.drawText(track, Qt.AlignmentFlag.AlignCenter,
-                         "Open a video to start marking segments")
+        painter.drawText(track, Qt.AlignmentFlag.AlignCenter, tr("timeline.empty"))
 
     def _paint_ruler(self, painter: QPainter, track: QRectF) -> None:
         font = QFont(painter.font())

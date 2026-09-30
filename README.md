@@ -10,6 +10,8 @@ Frame-accurate preview · multi-segment cutting · FFmpeg-powered export · neve
 
 Python 3.10+ · PyQt6 · OpenCV · FFmpeg · MIT
 
+**English** · [简体中文](README.zh-CN.md)
+
 </div>
 
 ---
@@ -18,10 +20,11 @@ Python 3.10+ · PyQt6 · OpenCV · FFmpeg · MIT
 
 | | |
 |---|---|
-| **Speed control** | Presets (0.5× / 1× / 2× / 4× / 8×) plus a free 0.1×–10× slider and spin box. Audio can be resampled to keep its pitch natural, muted outright, or pitch-shifted with the speed for the classic sped-up effect. |
-| **Video compression** | Resolution scaling (Original / 1080p / 720p / 480p), a CRF slider (18–32) and balance presets — *Web Fast*, *Balanced*, *Archival Quality* — plus direct control of the encoder preset. |
+| **Speed control** | Presets (0.5× / 1× / 2× / 4× / 8×) plus a free 0.1×–20× slider and spin box. Audio can be resampled to keep its pitch natural, muted outright, or pitch-shifted with the speed for the classic sped-up effect. **The preview and the export share one rate** — set it, press Play, and the preview runs at that speed. |
+| **Video compression** | Pick the encoder — **H.264, H.265/HEVC, VP9, AV1 or MPEG-4** — and SwiftCut shows *that encoder's own* quality scale and speed settings. Resolution scaling (Original / 1080p / 720p / 480p) and balance presets — *Web Fast*, *Balanced*, *Archival Quality* — tuned per encoder. |
 | **Image compression** | Batch-compress PNG / JPG / WebP with a quality target, max-width downscaling, metadata stripping and format conversion (e.g. bloated PNG → optimised WebP). |
 | **Multi-segment trimming** | Mark any number of `[in, out]` ranges on one clip, drag their edges and bodies on an interactive timeline, then export each as its own `clip_01.mp4`, `clip_02.mp4`… **or** stitch them all into one file. |
+| **Interface languages** | English and Simplified Chinese, switchable live from the **Language** menu — no restart. The choice is remembered, and a Chinese system locale is detected on first run. |
 | **Frame mode** | Step exactly one frame at a time with `←` / `→` (or the transport buttons), play/pause with `Space`, and export the displayed frame as a lossless PNG or a quality-95 JPG with an auto-generated `snapshot_00-01-24-12.png` timestamp name. |
 
 Everything heavy runs on a background thread behind a live progress bar and a terminal-style log, so the window never freezes mid-encode.
@@ -120,8 +123,8 @@ shows install instructions — and you can preview, step frames and save
 snapshots. Only exporting is disabled.
 
 > **Prefer a full build.** Minimal / LGPL FFmpeg builds ship without `libx264`.
-> SwiftCut detects this, falls back to the best encoder your build has, maps the
-> CRF slider onto `-q:v`, and says so in the log — but file sizes will be worse.
+> SwiftCut probes what your build really has, greys out the encoders it lacks,
+> and defaults to the best one available — see [Choosing an encoder](#choosing-an-encoder).
 
 ### 3. Run
 
@@ -130,6 +133,61 @@ python main.py                 # empty
 python main.py clip.mp4        # open a clip straight away
 python -m swiftcut             # equivalent
 ```
+
+---
+
+## Choosing an encoder
+
+**Compression & Quality → Video → Codec** picks the encoder. Each one speaks
+its own dialect, so the controls below it change to match rather than
+pretending one scale fits all:
+
+| Codec | Encoder | Quality | Speed control | Containers | Audio |
+|---|---|---|---|---|---|
+| H.264 / AVC *(default)* | `libx264` | CRF 18–32 | `-preset` ultrafast … veryslow | .mp4 .mkv .mov | AAC |
+| H.265 / HEVC | `libx265` | CRF 20–38 | `-preset` ultrafast … veryslow | .mp4 .mkv .mov | AAC |
+| AV1 | `libsvtav1` | CRF 15–50 | `-preset` 12 … 4 | .mp4 .mkv .webm | AAC / Opus |
+| AV1 | `libaom-av1` | CRF 15–50 | `-cpu-used` 6 … 4 | .mp4 .mkv .webm | AAC / Opus |
+| VP9 | `libvpx-vp9` | CRF 15–50 | `-cpu-used` 4 … 0 | .webm .mkv .mp4 | Opus / AAC |
+| MPEG-4 Part 2 | `mpeg4` | q:v 2–15 | *(none)* | .mp4 .mkv .mov | AAC |
+
+Speed options are listed fastest → slowest. Lower quality numbers mean better
+quality on every scale.
+
+* **What you see is what FFmpeg gets.** The slider shows the encoder's native
+  value; nothing is converted behind your back. Because CRF 23 means different
+  things to x264 and to VP9, a custom value does **not** carry over when you
+  switch codec — the controls restart from that encoder's *Balanced* preset.
+* **Only real options are offered.** The speed lists were benchmarked on
+  FFmpeg 9.0.1 and trimmed to steps that are actually slower than the last:
+  libvpx `cpu-used 5` measured *slower* than 4, and libaom `7`/`8` were no
+  faster than `6` in good-quality mode, so neither is offered.
+* **Presets are calibrated across encoders.** *Web Fast*, *Balanced* and
+  *Archival Quality* land in the same SSIM tier for every encoder on a 720p
+  test clip (about 0.985–0.994 / 0.992–0.997 / 0.997–0.999).
+* **Containers and audio follow the codec.** H.264 cannot go in WebM, so it is
+  not offered; picking VP9 moves to WebM, which also switches the audio to Opus
+  as the format requires. A container you chose yourself is kept if the new
+  codec supports it.
+* **HEVC plays on Apple devices** — MP4/MOV output is tagged `hvc1`, including
+  after a stream-copy merge.
+* Encoders missing from your FFmpeg build are shown greyed out, so you can see
+  what a full build would add.
+
+---
+
+## Changing the interface language
+
+Open the **Language** menu and pick **English** or **简体中文**. The whole
+interface changes immediately — no restart — and the choice is stored in
+`QSettings`, so the next launch starts in the language you left it in.
+
+On a first run with nothing stored, SwiftCut follows the system locale: a
+Chinese locale (`zh_CN`, `zh_TW`, `zh_HK`) starts in Simplified Chinese,
+everything else in English.
+
+Adding a language means adding one dict to `swiftcut/ui/i18n.py` and listing it
+in `LANGUAGES` — no `.ts`/`.qm` files and no extra build step.
 
 ---
 
@@ -226,16 +284,20 @@ SwiftCut/
 │   │   ├── main_window.py     # three-zone workspace assembly and all wiring
 │   │   ├── timeline.py        # custom multi-segment draggable timeline widget
 │   │   ├── widgets.py         # collapsible cards, video canvas, slider rows
+│   │   ├── i18n.py            # translation tables + language switching
 │   │   └── styles.py          # dark QSS theme + colour tokens
 │   └── assets/                # application icons
 ├── tests/
-│   └── test_engine.py         # pure-function tests for the command builders
+│   ├── test_engine.py         # pure-function tests for the command builders
+│   ├── test_encoders.py       # per-encoder arguments, limits and containers
+│   └── test_i18n.py           # translation-table completeness
 ├── main.py                    # entrypoint
 ├── launcher.py                # first-run bootstrapper (stdlib only)
 ├── build_exe.py               # PyInstaller build: launcher or bundled app
 ├── SwiftCut.bat               # double-click launcher, no build needed
 ├── requirements.txt
-└── README.md
+├── README.md
+└── README.zh-CN.md
 ```
 
 ---
@@ -285,6 +347,14 @@ which is what makes naive frame-steppers drift. `FrameReader` fixes this:
 Verified in testing across random access, 60 sequential steps, and single-frame
 *backward* stepping — the case that drifts most often.
 
+### Switching language without a restart
+
+Each language is one dict in `swiftcut/ui/i18n.py`, keyed by stable semantic
+names. Widgets register themselves as they are built, so a language change
+re-applies every string in place — no restart, no rebuilt layout. Combo boxes
+store **language-independent data** (`resample`, `720`, `Web Fast`) rather than
+their visible text, so relabelling the UI can never change what gets exported.
+
 ### The UI never blocks
 
 Decoding runs in `DecoderThread` (its own `QThread` with a condition variable
@@ -307,6 +377,11 @@ process and removes the partial output.
   as true encoder quality.
 * Segments may overlap if you drag them over each other; they are exported in
   start-time order regardless.
+* **SVT-AV1 is untested here.** The `libsvtav1` profile follows FFmpeg's
+  documented options (numeric `-preset`, CRF 1–63), but the FFmpeg build it was
+  developed against does not include SVT-AV1, so it has never been run for real.
+* **The process log stays in English** — it carries FFmpeg's own command lines
+  and output, which are technical rather than interface text.
 
 ---
 
@@ -314,12 +389,12 @@ process and removes the partial output.
 
 ```bash
 pip install pytest
-pytest -q            # 43 tests, no FFmpeg or display required
+pytest -q            # 115 tests, no FFmpeg or display required
 ```
 
-The test suite covers the command builders and formatting helpers only — they
-are pure, so they run in well under a second and need neither FFmpeg nor a
-display server.
+The suite covers the command builders, the per-encoder profiles and the
+translation tables — all pure, so it runs in well under a second and needs
+neither FFmpeg nor a display server.
 
 ### Using PySide6 instead
 

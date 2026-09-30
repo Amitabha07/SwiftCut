@@ -45,7 +45,15 @@ SEGMENT_COLORS = [
     "#f6a6ff",
 ]
 
-MONO_FONTS = '"JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace'
+#: CJK faces are appended to every stack so Chinese renders as glyphs rather
+#: than tofu boxes when the UI language is switched.
+UI_FONTS = ('"Segoe UI", "Inter", "SF Pro Text", "Ubuntu", '
+            '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", '
+            '"Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", '
+            'sans-serif')
+
+MONO_FONTS = ('"JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", '
+              '"Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace')
 
 
 def qcolor(token: str) -> QColor:
@@ -64,7 +72,7 @@ def segment_color(index: int) -> QColor:
 
 _QSS_TEMPLATE = """
 * {
-    font-family: "Segoe UI", "Inter", "SF Pro Text", "Ubuntu", sans-serif;
+    font-family: %(ui_font)s;
     font-size: 13px;
 }
 
@@ -397,7 +405,7 @@ QSplitter::handle:horizontal { width: 6px; }
 QSplitter::handle:vertical { height: 6px; }
 """
 
-DARK_QSS = _QSS_TEMPLATE % {**COLORS, "mono": MONO_FONTS}
+DARK_QSS = _QSS_TEMPLATE % {**COLORS, "mono": MONO_FONTS, "ui_font": UI_FONTS}
 
 
 def apply_theme(app: QApplication) -> None:
