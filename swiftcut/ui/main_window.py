@@ -15,7 +15,7 @@ from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSlot
 from PyQt6.QtGui import (QAction, QActionGroup, QDesktopServices, QImage,
                          QKeySequence, QShortcut)
 from PyQt6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox,
-                             QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                             QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox,
                              QPlainTextEdit, QProgressBar, QPushButton,
@@ -33,7 +33,9 @@ from ..core.ffmpeg_engine import (AUDIO_MODES, ENCODER_PROFILES, IMAGE_EXTENSION
                                   format_frame_stamp, format_size, format_timecode,
                                   probe_media, sanitize_stem)
 from ..core.frame_reader import DecoderThread
+from ..core.play_config import PlayConfig, load_play_config, save_play_config
 from .i18n import (LANGUAGES, current_language, language_name, set_language, tr)
+from .play_mode import PlayModeWindow, PlaySettingsDialog
 from .styles import COLORS
 from .timeline import TimelineWidget
 from .widgets import CollapsibleBox, SliderRow, VideoCanvas, section_label, separator
@@ -106,6 +108,8 @@ class MainWindow(QMainWindow):
         self.current_image: Optional[QImage] = None
         self.is_playing = False
         self.output_dir: Optional[Path] = None
+        self._play_config: PlayConfig = load_play_config()
+        self._play_window: Optional[PlayModeWindow] = None
 
         self.ffmpeg_path = find_ffmpeg()
         self.ffprobe_path = find_ffprobe()
@@ -200,6 +204,8 @@ class MainWindow(QMainWindow):
         self._update_timecode()
         self._refresh_controls()
         self.timeline.update()
+        if self._play_window is not None:
+            self._play_window.retranslate()
 
     def _refresh_dynamic_text(self) -> None:
         """Re-render labels whose content depends on current state."""
@@ -324,8 +330,15 @@ class MainWindow(QMainWindow):
         self.ffmpeg_badge.setAlignment(Qt.AlignmentFlag.AlignRight
                                        | Qt.AlignmentFlag.AlignVCenter)
 
+        self.btn_play_mode = QPushButton()
+        self._t(self.btn_play_mode, "btn.play_mode")
+        self._t(self.btn_play_mode, "tip.play_mode", "setToolTip")
+        self.btn_play_mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_play_mode.clicked.connect(self.open_play_mode)
+
         row.addWidget(self.open_button)
         row.addLayout(info_column, 1)
+        row.addWidget(self.btn_play_mode)
         row.addWidget(self.ffmpeg_badge)
         return row
 
@@ -884,6 +897,21 @@ class MainWindow(QMainWindow):
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
 
+        # -- Play Mode ----------------------------------------------------- #
+        play_menu = self.menuBar().addMenu("")
+        self._t(play_menu, "menu.play", "setTitle")
+
+        self._play_mode_action = QAction(self)
+        self._t(self._play_mode_action, "menu.play_mode")
+        self._play_mode_action.setShortcut(QKeySequence("F"))
+        self._play_mode_action.triggered.connect(self.open_play_mode)
+        play_menu.addAction(self._play_mode_action)
+
+        play_settings_action = QAction(self)
+        self._t(play_settings_action, "menu.play_settings")
+        play_settings_action.triggered.connect(self.open_play_settings)
+        play_menu.addAction(play_settings_action)
+
         # -- Language ------------------------------------------------------ #
         language_menu = self.menuBar().addMenu("")
         self._t(language_menu, "menu.language", "setTitle")
@@ -993,6 +1021,7 @@ class MainWindow(QMainWindow):
             self._error(tr("dlg.busy_title"), tr("dlg.busy_text"))
             return
 
+        self._close_play_window()
         self._stop_decoder()
         self.current_image = None
         self.canvas.clear()
@@ -1144,6 +1173,83 @@ class MainWindow(QMainWindow):
             f"{format_timecode(current, True)} / {format_timecode(total, True)}")
         self.frame_label.setText(tr("label.frame_counter", index=self.frame_index,
                                     total=max(0, self.frame_count - 1)))
+
+    # ================================================================== #
+    # Play Mode (fullscreen watching with audio)
+    # ================================================================== #
+
+    def open_play_mode(self) -> None:
+        """Open the current video in fullscreen Play Mode at the current playhead."""
+        if not self.media or self.frame_count <= 0:
+            return
+        if self._job_running():
+            self._error(tr("dlg.busy_title"), tr("dlg.busy_text"))
+            return
+
+        if self._play_window is not None:
+            self._play_window.raise_()
+            self._play_window.activateWindow()
+            return
+
+        if self.is_playing and self.decoder is not None:
+            self.decoder.pause()
+            self.is_playing = False
+            self._update_play_button()
+
+        start_sec = self.frame_index / self.fps if self.fps else 0.0
+        duration = self.timeline.duration or self.media.duration
+
+        window = PlayModeWindow(
+            media_path=self.media.path,
+            start_seconds=start_sec,
+            duration_seconds=duration,
+            config=self._play_config,
+            parent=None,
+        )
+        window.setWindowIcon(self.windowIcon())
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        window.configChanged.connect(self._on_play_config_changed)
+        window.playbackError.connect(
+            lambda msg: self.log(tr("log.play_error", error=msg)))
+        window.closedAt.connect(self._on_play_mode_closed)
+
+        self._play_window = window
+        self.log(tr("log.play_mode_enter",
+                    timecode=format_timecode(start_sec, True)))
+        window.start_fullscreen()
+
+    def open_play_settings(self) -> None:
+        """Configure Play Mode jump seconds and hold-to-speed shortcuts."""
+        dialog = PlaySettingsDialog(self._play_config, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_config:
+            self._play_config = dialog.result_config
+            save_play_config(self._play_config)
+            if self._play_window is not None:
+                self._play_window.apply_config(self._play_config)
+
+    @pyqtSlot(object)
+    def _on_play_config_changed(self, config: PlayConfig) -> None:
+        self._play_config = config.copy()
+
+    @pyqtSlot(float)
+    def _on_play_mode_closed(self, seconds: float) -> None:
+        self._play_window = None
+        if self.decoder is not None and self.frame_count > 0 and self.fps > 0:
+            self.seek_frame(int(round(seconds * self.fps)))
+            self.log(tr("log.play_mode_exit",
+                        timecode=format_timecode(seconds, True)))
+        self.raise_()
+        self.activateWindow()
+
+    def _close_play_window(self) -> None:
+        if self._play_window is not None:
+            window = self._play_window
+            self._play_window = None
+            try:
+                window.closedAt.disconnect(self._on_play_mode_closed)
+            except (TypeError, RuntimeError):
+                pass
+            window.close()
 
     # ================================================================== #
     # Snapshots
@@ -1529,8 +1635,11 @@ class MainWindow(QMainWindow):
         has_segment = 0 <= self.timeline.selected_index < len(self.timeline.segments())
 
         for widget in (self.btn_first, self.btn_prev, self.btn_play, self.btn_next,
-                       self.btn_last, self.btn_snapshot, self.btn_add_segment):
+                       self.btn_last, self.btn_snapshot, self.btn_add_segment,
+                       self.btn_play_mode):
             widget.setEnabled(has_video and not busy)
+        if hasattr(self, "_play_mode_action"):
+            self._play_mode_action.setEnabled(has_video and not busy)
 
         self.btn_set_in.setEnabled(has_video and not busy)
         self.btn_set_out.setEnabled(has_video and not busy)
@@ -1768,6 +1877,10 @@ class MainWindow(QMainWindow):
             ("Delete", tr("sc.delete")),
             ("Ctrl + O", tr("sc.open")),
             ("Ctrl + E", tr("sc.export")),
+            ("F", tr("sc.play_mode")),
+            ("← / → (Play)", tr("sc.play_jump")),
+            ("0–4 / Custom", tr("sc.play_hold_speed")),
+            ("Esc (Play)", tr("sc.play_exit")),
         ]
         body = "".join(f"<tr><td><b>{key}</b></td><td>{text}</td></tr>"
                        for key, text in rows)
@@ -1801,5 +1914,6 @@ class MainWindow(QMainWindow):
                 return
             self.worker.cancel()
             self.worker.wait(5000)
+        self._close_play_window()
         self._stop_decoder()
         event.accept()

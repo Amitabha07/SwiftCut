@@ -99,11 +99,13 @@ def build_bundled(onefile: bool, console: bool, with_ffmpeg: bool = False) -> Pa
             cmd.append(f"--add-binary={binary}{separator}ffmpeg")
             print(f"bundling {binary.name} ({binary.stat().st_size / 1048576:.0f} MB)")
     cmd += ["--hidden-import=PyQt6.QtCore", "--hidden-import=PyQt6.QtGui",
-            "--hidden-import=PyQt6.QtWidgets"]
+            "--hidden-import=PyQt6.QtWidgets",
+            "--hidden-import=PyQt6.QtMultimedia",
+            "--hidden-import=PyQt6.QtMultimediaWidgets"]
     # Qt ships many modules SwiftCut never touches; dropping them saves ~80 MB.
     for unwanted in ("PyQt6.QtWebEngineCore", "PyQt6.QtWebEngineWidgets",
                      "PyQt6.QtQml", "PyQt6.QtQuick", "PyQt6.Qt3DCore",
-                     "PyQt6.QtBluetooth", "PyQt6.QtMultimedia", "tkinter",
+                     "PyQt6.QtBluetooth", "tkinter",
                      "matplotlib", "scipy", "pandas"):
         cmd += ["--exclude-module", unwanted]
     cmd.append(str(ROOT / "main.py"))
