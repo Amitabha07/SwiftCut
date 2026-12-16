@@ -20,8 +20,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, QSizeF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QKeySequence, QPainter
+from PyQt6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSizeF, Qt,
+                          QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import QBrush, QColor, QCursor, QKeySequence, QPainter
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 from PyQt6.QtWidgets import (QDialog, QDoubleSpinBox, QFrame, QGraphicsScene,
@@ -43,15 +44,18 @@ from .i18n import tr
 from .styles import COLORS
 from .widgets import separator
 
-_HUD_HIDE_MS = 2500
+_CURSOR_HIDE_MS = 2000
 _OSD_HIDE_MS = 950
 _CLICK_DELAY_MS = 220
+_HOT_ZONE_MARGIN = 16
+_HOT_ZONE_SIDE_PAD = 24
 
 
 class _ClickJumpSlider(QSlider):
     """Horizontal slider where clicking anywhere on the groove jumps straight there."""
 
     jumped = pyqtSignal(int)
+    released = pyqtSignal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
@@ -97,6 +101,7 @@ class _ClickJumpSlider(QSlider):
             self.setValue(value)
             self.setSliderDown(False)
             self.jumped.emit(value)
+            self.released.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -453,7 +458,8 @@ class PlayModeWindow(QWidget):
         self._closed_emitted = False
         self._dialog_open = False
         self._menu_open = False
-        self._hud_visible = True
+        self._top_zone = QRect()
+        self._bottom_zone = QRect()
 
         self.setWindowTitle(f"SwiftCut — {self._media_path.name}")
         self.setMinimumSize(640, 360)
@@ -478,7 +484,7 @@ class PlayModeWindow(QWidget):
 
         self._view.singleClicked.connect(self.toggle_playback)
         self._view.doubleClicked.connect(self.toggle_fullscreen)
-        self._view.mouseMoved.connect(self._on_user_activity)
+        self._view.mouseMoved.connect(self._on_pointer_moved)
         self._view.wheelDelta.connect(lambda step: self.adjust_volume(step * 0.05))
 
         # -- Floating overlays --------------------------------------------- #
@@ -487,10 +493,10 @@ class PlayModeWindow(QWidget):
         self._build_osd()
 
         # -- Timers -------------------------------------------------------- #
-        self._hud_timer = QTimer(self)
-        self._hud_timer.setSingleShot(True)
-        self._hud_timer.setInterval(_HUD_HIDE_MS)
-        self._hud_timer.timeout.connect(self._maybe_hide_hud)
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setSingleShot(True)
+        self._cursor_timer.setInterval(_CURSOR_HIDE_MS)
+        self._cursor_timer.timeout.connect(self._maybe_hide_cursor)
 
         self._osd_timer = QTimer(self)
         self._osd_timer.setSingleShot(True)
@@ -528,7 +534,7 @@ class PlayModeWindow(QWidget):
         self._layout_overlays()
         self._update_fullscreen_button()
         self._player.play()
-        self._show_hud()
+        self._sync_hud_visibility()
 
     def current_position_seconds(self) -> float:
         """Latest playback position in seconds (used to sync Edit Mode)."""
@@ -563,6 +569,7 @@ class PlayModeWindow(QWidget):
     def _build_top_bar(self) -> None:
         self._top_bar = QFrame(self)
         self._top_bar.setMouseTracking(True)
+        self._top_bar.setVisible(False)
         self._top_bar.setStyleSheet(
             "QFrame {"
             "  background-color: rgba(18, 20, 25, 215);"
@@ -610,6 +617,7 @@ class PlayModeWindow(QWidget):
     def _build_bottom_bar(self) -> None:
         self._bottom_bar = QFrame(self)
         self._bottom_bar.setMouseTracking(True)
+        self._bottom_bar.setVisible(False)
         self._bottom_bar.setStyleSheet(
             "QFrame {"
             "  background-color: rgba(18, 20, 25, 224);"
@@ -627,6 +635,7 @@ class PlayModeWindow(QWidget):
         self._seek_slider = _ClickJumpSlider(self._bottom_bar)
         self._seek_slider.setRange(0, 0)
         self._seek_slider.jumped.connect(self._on_seek_slider)
+        self._seek_slider.released.connect(self._sync_hud_visibility)
         col.addWidget(self._seek_slider)
 
         # Transport + speed + volume row
@@ -666,6 +675,7 @@ class PlayModeWindow(QWidget):
         self._volume_slider.setRange(0, 100)
         self._volume_slider.setFixedWidth(100)
         self._volume_slider.jumped.connect(self._on_volume_slider)
+        self._volume_slider.released.connect(self._sync_hud_visibility)
 
         controls.addWidget(self._btn_play)
         controls.addWidget(self._btn_back)
@@ -718,16 +728,20 @@ class PlayModeWindow(QWidget):
 
         top_h = self._top_bar.sizeHint().height()
         self._top_bar.setGeometry(0, 0, w, top_h)
+        self._top_zone = QRect(0, 0, w, top_h + _HOT_ZONE_MARGIN)
 
         margin_x = min(36, max(12, w // 30))
         bar_w = max(320, min(w - 2 * margin_x, 1120))
         bar_h = self._bottom_bar.sizeHint().height()
-        self._bottom_bar.setGeometry(
-            (w - bar_w) // 2,
-            max(top_h + 8, h - bar_h - 18),
-            bar_w,
-            bar_h,
-        )
+        bar_x = (w - bar_w) // 2
+        bar_y = max(top_h + 8, h - bar_h - 18)
+        self._bottom_bar.setGeometry(bar_x, bar_y, bar_w, bar_h)
+
+        zone_x = max(0, bar_x - _HOT_ZONE_SIDE_PAD)
+        zone_right = min(w, bar_x + bar_w + _HOT_ZONE_SIDE_PAD)
+        zone_y = max(0, bar_y - _HOT_ZONE_MARGIN)
+        self._bottom_zone = QRect(
+            zone_x, zone_y, max(0, zone_right - zone_x), max(0, h - zone_y))
 
         self._position_osd()
         self._top_bar.raise_()
@@ -743,32 +757,50 @@ class PlayModeWindow(QWidget):
 
     # -- HUD & OSD helpers ------------------------------------------------- #
 
-    def _show_hud(self) -> None:
-        self._hud_visible = True
-        self._top_bar.setVisible(True)
-        self._bottom_bar.setVisible(True)
+    def _restore_cursor(self) -> None:
         self.unsetCursor()
         self._view.viewport().unsetCursor()
-        if self._is_playing() and not self._dialog_open and not self._menu_open:
-            self._hud_timer.start()
+
+    def _sync_hud_visibility(
+        self,
+        pointer_pos: Optional[QPoint] = None,
+        *,
+        pointer_inside: Optional[bool] = None,
+    ) -> None:
+        """Always hide bars unless the pointer is in that bar's area."""
+        pos = self.mapFromGlobal(QCursor.pos()) if pointer_pos is None else pointer_pos
+        inside = self.rect().contains(pos) if pointer_inside is None else pointer_inside
+
+        slider_dragging = (self._seek_slider.isSliderDown()
+                           or self._volume_slider.isSliderDown())
+        show_top = inside and self._top_zone.contains(pos)
+        show_bottom = (
+            (inside and self._bottom_zone.contains(pos))
+            or self._menu_open
+            or slider_dragging
+        )
+
+        self._top_bar.setVisible(show_top)
+        self._bottom_bar.setVisible(show_bottom)
+
+        if (show_top or show_bottom or not self._is_playing()
+                or self._dialog_open or self._menu_open or not self.isFullScreen()):
+            self._cursor_timer.stop()
+            self._restore_cursor()
         else:
-            self._hud_timer.stop()
+            self._cursor_timer.start()
 
-    def _maybe_hide_hud(self) -> None:
-        if not self._is_playing() or self._dialog_open or self._menu_open:
+    def _maybe_hide_cursor(self) -> None:
+        if (not self._is_playing() or self._dialog_open or self._menu_open
+                or not self.isFullScreen()
+                or self._top_bar.isVisible() or self._bottom_bar.isVisible()):
             return
-        if self._top_bar.underMouse() or self._bottom_bar.underMouse():
-            self._hud_timer.start()
-            return
-        self._hud_visible = False
-        self._top_bar.setVisible(False)
-        self._bottom_bar.setVisible(False)
-        if self.isFullScreen():
-            self.setCursor(Qt.CursorShape.BlankCursor)
-            self._view.viewport().setCursor(Qt.CursorShape.BlankCursor)
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self._view.viewport().setCursor(Qt.CursorShape.BlankCursor)
 
-    def _on_user_activity(self) -> None:
-        self._show_hud()
+    def _on_pointer_moved(self) -> None:
+        self._restore_cursor()
+        self._sync_hud_visibility()
 
     def _show_osd(self, text: str, *, persistent: bool = False,
                   accent: bool = False) -> None:
@@ -816,7 +848,7 @@ class PlayModeWindow(QWidget):
             self._player.setPlaybackRate(self._controller.effective_speed)
             self._player.play()
             self._show_osd(tr("play.osd_playing"))
-        self._show_hud()
+        self._sync_hud_visibility()
 
     def jump_by(self, delta_seconds: float) -> None:
         current = (self._pending_seek_ms if self._pending_seek_ms is not None
@@ -835,8 +867,6 @@ class PlayModeWindow(QWidget):
 
         sign = "+" if delta_seconds >= 0 else "-"
         self._show_osd(f"{sign}{format_seconds(abs(delta_seconds))}")
-        if self._hud_visible:
-            self._show_hud()
 
     def set_base_speed(self, speed: float) -> None:
         effective = self._controller.set_base_speed(speed)
@@ -869,13 +899,12 @@ class PlayModeWindow(QWidget):
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
             self.showNormal()
-            self.unsetCursor()
-            self._view.viewport().unsetCursor()
+            self._restore_cursor()
         else:
             self.showFullScreen()
         self._update_fullscreen_button()
         self._layout_overlays()
-        self._show_hud()
+        self._sync_hud_visibility()
         self.setFocus()
 
     def _show_speed_menu(self) -> None:
@@ -891,24 +920,23 @@ class PlayModeWindow(QWidget):
         custom.triggered.connect(self._prompt_custom_speed)
 
         self._menu_open = True
-        self._hud_timer.stop()
+        self._sync_hud_visibility()
         try:
             pos = self._btn_speed.mapToGlobal(self._btn_speed.rect().topLeft())
             menu.exec(pos - self._menu_offset(menu))
         finally:
             self._menu_open = False
             self.setFocus()
-            self._show_hud()
+            self._sync_hud_visibility()
 
     @staticmethod
-    def _menu_offset(menu: QMenu):
-        from PyQt6.QtCore import QPoint
+    def _menu_offset(menu: QMenu) -> QPoint:
         return QPoint(0, menu.sizeHint().height() + 4)
 
     def _prompt_custom_speed(self) -> None:
         self._release_all_holds()
         self._dialog_open = True
-        self._hud_timer.stop()
+        self._sync_hud_visibility()
         try:
             value, ok = QInputDialog.getDouble(
                 self,
@@ -925,7 +953,7 @@ class PlayModeWindow(QWidget):
         finally:
             self._dialog_open = False
             self.setFocus()
-            self._show_hud()
+            self._sync_hud_visibility()
 
     def open_settings_dialog(self) -> None:
         self._release_all_holds()
@@ -933,9 +961,7 @@ class PlayModeWindow(QWidget):
         if was_playing:
             self._player.pause()
         self._dialog_open = True
-        self._hud_timer.stop()
-        self.unsetCursor()
-        self._view.viewport().unsetCursor()
+        self._sync_hud_visibility()
         try:
             dialog = PlaySettingsDialog(self._config, self)
             if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_config:
@@ -950,7 +976,7 @@ class PlayModeWindow(QWidget):
                 self._player.setPlaybackRate(self._controller.effective_speed)
                 self._player.play()
             self.setFocus()
-            self._show_hud()
+            self._sync_hud_visibility()
 
     # -- UI sync helpers --------------------------------------------------- #
 
@@ -1032,7 +1058,7 @@ class PlayModeWindow(QWidget):
             self._apply_pending_seek()
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._release_all_holds()
-            self._show_hud()
+            self._sync_hud_visibility()
 
     def _on_seekable_changed(self, seekable: bool) -> None:
         if seekable:
@@ -1056,12 +1082,7 @@ class PlayModeWindow(QWidget):
 
     def _on_state_changed(self, _state: QMediaPlayer.PlaybackState) -> None:
         self._update_play_button()
-        if self._is_playing():
-            if self._hud_visible and not self._dialog_open and not self._menu_open:
-                self._hud_timer.start()
-        else:
-            self._hud_timer.stop()
-            self._show_hud()
+        self._sync_hud_visibility()
 
     def _on_player_error(self, _error: QMediaPlayer.Error, message: str) -> None:
         detail = message or "Playback failed"
@@ -1076,7 +1097,7 @@ class PlayModeWindow(QWidget):
         else:
             self._pending_seek_ms = self._last_pos_ms
         self._update_timecode(self._last_pos_ms)
-        self._show_hud()
+        self._sync_hud_visibility()
 
     def _on_volume_slider(self, percent: int) -> None:
         vol = max(0.0, min(1.0, percent / 100.0))
@@ -1086,7 +1107,7 @@ class PlayModeWindow(QWidget):
         save_play_config(self._config)
         self.configChanged.emit(self._config.copy())
         self._sync_volume_controls()
-        self._show_hud()
+        self._sync_hud_visibility()
 
     # -- Hold-speed release safety ----------------------------------------- #
 
@@ -1196,12 +1217,17 @@ class PlayModeWindow(QWidget):
         super().keyReleaseEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        self._on_user_activity()
+        self._on_pointer_moved()
         super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._sync_hud_visibility(pointer_inside=False)
+        super().leaveEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._layout_overlays()
+        self._sync_hud_visibility()
 
     def focusOutEvent(self, event) -> None:
         self._release_all_holds()
@@ -1214,7 +1240,7 @@ class PlayModeWindow(QWidget):
 
     def closeEvent(self, event) -> None:
         self._release_all_holds()
-        self._hud_timer.stop()
+        self._cursor_timer.stop()
         self._osd_timer.stop()
         final_seconds = self.current_position_seconds()
         self._player.stop()
